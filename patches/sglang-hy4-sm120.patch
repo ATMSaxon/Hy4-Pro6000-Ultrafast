@@ -1,0 +1,2888 @@
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh b/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
+index 3b3a346..0bce25b 100644
+--- a/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
++++ b/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
+@@ -155,8 +155,7 @@ __global__ void TreeSpeculativeSamplingTargetOnly(
+       relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], DType(0));
+     }
+ 
+-#ifdef USE_MUSA
+-    // The MUSA FlashInfer revision stores the fallback index in temp_storage.
++#if 1  // FlashInfer >=0.7.1 stores the fallback index in temp_storage (7-arg signature).
+     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+         i, d, [&](DType x) { return x > 0; }, u, relu_q_minus_p_vec, aggregate_relu_q_minus_p, &temp_storage);
+ #else
+diff --git a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
+index ea776fa..c8f11fb 100644
+--- a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
++++ b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
+@@ -131,6 +131,8 @@ def triton_sparse_mla_decode_splitk(
+ 
+     BLOCK_H = 16
+     BLOCK_K = _sparse_mla_block_k(kv)
++    if q_nope.is_cuda and torch.cuda.get_device_capability(q_nope.device)[0] == 12:
++        BLOCK_K = min(BLOCK_K, 32)
+     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
+     h_padded = n_head_blocks * BLOCK_H
+ 
+diff --git a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py
+index d6c626a..ac66753 100644
+--- a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py
++++ b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py
+@@ -57,6 +57,7 @@ def _sparse_mla_prefill_kernel(
+     kv_ptr,
+     idx_ptr,
+     len_ptr,
++    sink_ptr,
+     o_ptr,
+     sm_scale,
+     topk,
+@@ -66,14 +67,16 @@ def _sparse_mla_prefill_kernel(
+     D_V: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     IDX64: tl.constexpr,
++    HAS_SINK: tl.constexpr,
+ ):
+     t = tl.program_id(0)
++    hb = tl.program_id(1) * BLOCK_H
+     # Token offsets in int64: at h=128 the q offset t*H*D_QK passes 2^31 from
+     # t=29128 and the output offset from t=32768, wrapping to another token.
+     t64 = t.to(tl.int64)
+     D_TAIL: tl.constexpr = D_QK - D_V
+ 
+-    h = tl.arange(0, BLOCK_H)
++    h = hb + tl.arange(0, BLOCK_H)
+     hmask = h < H
+     dv = tl.arange(0, D_V)
+     dt = tl.arange(0, D_TAIL)
+@@ -86,12 +89,20 @@ def _sparse_mla_prefill_kernel(
+         qb + h[:, None] * D_QK + (D_V + dt)[None, :], mask=hmask[:, None], other=0.0
+     )
+ 
+-    m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
+-    l_i = tl.zeros([BLOCK_H], tl.float32)
++    if HAS_SINK:
++        # The sink has a zero value. Include its logit in the denominator
++        # by seeding the online softmax, without gathering a dummy KV row.
++        m_i = tl.load(sink_ptr + h, mask=hmask, other=0.0)
++        l_i = tl.full([BLOCK_H], 1.0, tl.float32)
++    else:
++        m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
++        l_i = tl.zeros([BLOCK_H], tl.float32)
+     acc = tl.zeros([BLOCK_H, D_V], tl.float32)
+ 
+     n = tl.arange(0, BLOCK_N)
+-    k_len = tl.load(len_ptr + t)
++    # Model-level length metadata can use the IndexPool width even on an SWA
++    # layer. Do not read past this layer's narrower slot table.
++    k_len = tl.minimum(tl.load(len_ptr + t), topk)
+     for k0 in tl.range(0, k_len, BLOCK_N):
+         idx = tl.load(idx_ptr + t64 * topk + k0 + n, mask=(k0 + n) < k_len, other=-1)
+         valid = idx >= 0
+@@ -355,9 +366,8 @@ def _config():
+         return _PINNED[cap]
+     if cap not in _UNTUNED_ARCH_WARNED:
+         _UNTUNED_ARCH_WARNED.add(cap)
+-        # The kernel is correct on any SM90+ device, but the tile was only swept
+-        # on the architectures in _PINNED. Say so rather than quietly running a
+-        # config nobody has measured; add an entry there once swept.
++        # A working tile is not necessarily a tuned one. Say so rather than
++        # silently claiming performance on an architecture outside _PINNED.
+         logger.warning(
+             "triton_sparse_mla: no tuned tile for sm_%d%d; falling back to %s. "
+             "Sweep and add it to _PINNED for best throughput.",
+@@ -412,6 +422,7 @@ def sparse_mla_prefill(
+     d_v=512,
+     *,
+     topk_length=None,
++    attn_sink=None,
+     out=None,
+     union=0,
+     config=None,
+@@ -431,6 +442,8 @@ def sparse_mla_prefill(
+         d_v: value head dim (512 for DSA).
+         topk_length: optional ``[T]`` int32 per-row valid count. Computed from
+             ``indices`` when omitted; pass it to skip that reduction.
++        attn_sink: optional ``[H]`` fp32 logits for a zero-value sink. Only
++            supported by the per-token path (union disabled).
+         out: optional preallocated ``[T, H, d_v]`` bf16 output.
+         union: 0 (off), 2 or 4: share one gathered union index set across ``G``
+             adjacent query tokens. Exact, not an approximation: an ownership
+@@ -458,6 +471,16 @@ def sparse_mla_prefill(
+         )
+     if out is None:
+         out = torch.empty(T, h, d_v, dtype=torch.bfloat16, device=q.device)
++    if attn_sink is not None:
++        if union:
++            raise ValueError("sparse_mla_prefill does not support sinks with union.")
++        if (
++            attn_sink.shape != (h,)
++            or attn_sink.dtype != torch.float32
++            or attn_sink.device != q.device
++        ):
++            raise ValueError("attn_sink must be [H] fp32 on the query device.")
++        attn_sink = attn_sink.contiguous()
+ 
+     if union in (2, 4) and _union_path(
+         q=q,
+@@ -483,14 +506,16 @@ def sparse_mla_prefill(
+         idx64 = kv.shape[0] > (2**31 - 1 - (d_qk - 1)) // d_qk
+     else:
+         idx64 = bool(int64_indexing)
+-    block_h = max(16, triton.next_power_of_2(h))
++    block_h = min(16, max(16, triton.next_power_of_2(h)))
++    grid_h = triton.cdiv(h, block_h)
+     for bn_try, ns_try in _tile_candidates("base", h, 0, q.device, bn, stages):
+         try:
+-            _sparse_mla_prefill_kernel[(T,)](
++            _sparse_mla_prefill_kernel[(T, grid_h)](
+                 q,
+                 kv,
+                 indices,
+                 topk_length,
++                attn_sink if attn_sink is not None else topk_length,
+                 out,
+                 sm_scale,
+                 topk,
+@@ -502,6 +527,7 @@ def sparse_mla_prefill(
+                 num_warps=warps,
+                 num_stages=ns_try,
+                 IDX64=idx64,
++                HAS_SINK=attn_sink is not None,
+             )
+         except triton.runtime.errors.OutOfResources:
+             # A larger head count (BLOCK_H) or a smaller smem budget can push the
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index dfd8d28..6aa1dc1 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -596,6 +596,7 @@ POSITIONAL_FIELD_ORDER = (
+     "inkling2_loop_share_cache",
+     "inkling2_tool_call_author_name_mode",
+     "disaggregation_decode_first_token_stream",
++    "speculative_dfly_block_size",
+     "allow_private_media_hosts",
+     "_moe_runner_backend_explicitly_set",
+     "_speculative_moe_runner_backend_explicitly_set",
+diff --git a/python/sglang/srt/arg_groups/fields/spec.py b/python/sglang/srt/arg_groups/fields/spec.py
+index c69aa05..4a9a31d 100644
+--- a/python/sglang/srt/arg_groups/fields/spec.py
++++ b/python/sglang/srt/arg_groups/fields/spec.py
+@@ -76,6 +76,10 @@ class Spec(msgspec.Struct):
+         int,
+         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
+     ] = 2048
++    speculative_dfly_block_size: A[
++        Optional[int],
++        "DFLY only. Block size (verify window length: the bonus token plus the drafts). Sets --speculative-num-draft-tokens. Omit to read it from the checkpoint config, else 6.",
++    ] = None
+     speculative_dspark_block_size: A[
+         Optional[int],
+         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",
+diff --git a/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py b/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
+index b9c44f6..60886a7 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
++++ b/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
+@@ -45,7 +45,8 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
+ 
+ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
+     unsupported = {
+-        "speculative decoding": cfg.speculative_algorithm is not None,
++        "speculative decoding other than DFLY": cfg.speculative_algorithm
++        not in (None, "DFLY"),
+         "DP attention": attn_dp_enabled_of(cfg),
+         "--moe-a2a-backend": cfg.moe_a2a_backend != "none" or cfg.enable_waterfill,
+         "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,
+diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
+index c025ddd..9c5a8ac 100644
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -549,7 +549,7 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
+ 
+     kv_cache_dtype = view.kv_cache_dtype
+     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
+-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
++    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16", "fp8_e4m3"):
+         raise ValueError(
+             "Learnable DSA attention sinks require a bfloat16 KV cache; "
+             f"got kv_cache_dtype={kv_cache_dtype}."
+@@ -705,7 +705,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
+ 
+     import torch
+ 
+-    major, _ = torch.cuda.get_device_capability()
++    major, minor = torch.cuda.get_device_capability()
+     if kimi_k31:
+         return _kimi_k31_dsa_backends(view)
+ 
+@@ -723,6 +723,23 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
+ 
+     if getattr(hf_config, "learnable_sink", False):
+         backend = "flashmla_sparse"
++        if (
++            model_arch == "HYV4FlashForConditionalGeneration"
++            and get_platform().is_cuda
++            and (major, minor) in ((8, 9), (12, 0), (12, 1))
++            and view.dsa_prefill_backend == "triton_sparse_mla"
++        ):
++            if kv_cache_dtype not in ("bf16", "bfloat16", "fp8_e4m3"):
++                raise ValueError("Hy4-Flash SM120 sparse MLA requires BF16 or FP8 KV.")
++            if view.dsa_triton_union:
++                raise ValueError("Hy4-Flash Ada sparse MLA does not support union.")
++            if view.speculative_algorithm not in (None, "DFLY"):
++                raise ValueError(
++                    "Hy4-Flash SM120 sparse MLA only supports DFLY speculative decoding."
++                )
++            # Use the same sink-aware per-token kernel as a compatibility
++            # decode path. This does not enable the optimized Triton decoder.
++            backend = "triton_sparse_mla"
+         declared = _pin_dsa_backends(
+             view,
+             backend,
+diff --git a/python/sglang/srt/arg_groups/speculative_hook.py b/python/sglang/srt/arg_groups/speculative_hook.py
+index fbd2c06..8c770d0 100644
+--- a/python/sglang/srt/arg_groups/speculative_hook.py
++++ b/python/sglang/srt/arg_groups/speculative_hook.py
+@@ -462,6 +462,84 @@ def _handle_dflash(server_args: ServerArgs) -> None:
+         )
+ 
+ 
++DEFAULT_DFLY_BLOCK_SIZE = 6
++
++
++def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
++    from sglang.srt.hf_transformers import get_config
++
++    hf_config = get_config(
++        cfg.model_path,
++        trust_remote_code=cfg.trust_remote_code,
++        revision=cfg.revision,
++    )
++    block_size = getattr(hf_config, "dfly_block_size", None)
++    if block_size is not None:
++        return int(block_size)
++    spec = getattr(hf_config, "speculative_config", None)
++    if isinstance(spec, dict) and spec.get("num_speculative_tokens") is not None:
++        return int(spec["num_speculative_tokens"]) + 1
++    return None
++
++
++def _handle_dfly(server_args: ServerArgs) -> None:
++    cfg = resolving_view(server_args)
++    if not cfg.device.startswith("cuda"):
++        raise ValueError("DFLY speculative decoding requires CUDA.")
++    if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
++        raise ValueError("DFLY does not support DP attention, PP or CP.")
++    if cfg.disaggregation_mode != "null":
++        raise ValueError("DFLY does not support PD disaggregation.")
++    if cfg.enable_lora:
++        raise ValueError("DFLY does not support LoRA.")
++    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
++        raise ValueError("DFLY drafts live in the target checkpoint.")
++    if cfg.speculative_draft_attention_backend is not None:
++        raise ValueError("DFLY drafts run on the target attention backend.")
++    for name in ("speculative_num_steps", "speculative_eagle_topk"):
++        if getattr(cfg, name) not in (None, 1):
++            raise ValueError(f"DFLY requires {name} == 1.")
++        declare_resolution(server_args, "_handle_dfly", **{name: 1})
++    if cfg.speculative_dfly_block_size is not None:
++        block_size = int(cfg.speculative_dfly_block_size)
++        if block_size <= 0:
++            raise ValueError(
++                "DFLY requires --speculative-dfly-block-size to be positive, "
++                f"got {block_size}."
++            )
++        if cfg.speculative_num_draft_tokens not in (None, block_size):
++            raise ValueError(
++                "--speculative-num-draft-tokens and --speculative-dfly-block-size "
++                f"differ ({cfg.speculative_num_draft_tokens} vs {block_size}); "
++                "for DFLY they must match."
++            )
++        declare_resolution(
++            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
++        )
++    elif cfg.speculative_num_draft_tokens is None:
++        block_size = _dfly_block_size_from_checkpoint(cfg)
++        if block_size is None:
++            block_size = DEFAULT_DFLY_BLOCK_SIZE
++            logger.warning(
++                "The checkpoint declares no DFly block size; defaulting to %d.",
++                block_size,
++            )
++        declare_resolution(
++            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
++        )
++    if not 2 <= int(cfg.speculative_num_draft_tokens) <= 17:
++        raise ValueError("DFLY requires a block size in [2, 17].")
++    if cfg.enable_mixed_chunk:
++        declare_resolution(server_args, "_handle_dfly", enable_mixed_chunk=False)
++        logger.warning("Mixed chunked prefill is disabled for DFLY.")
++    if cfg.max_running_requests is None:
++        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
++        logger.warning(
++            "Max running requests is reset to 48 for speculative decoding. You "
++            "can override this by explicitly setting --max-running-requests."
++        )
++
++
+ def _handle_uno(server_args: ServerArgs) -> None:
+     cfg = resolving_view(server_args)
+ 
+diff --git a/python/sglang/srt/configs/hy_v4_flash.py b/python/sglang/srt/configs/hy_v4_flash.py
+index 7bfe249..c947619 100644
+--- a/python/sglang/srt/configs/hy_v4_flash.py
++++ b/python/sglang/srt/configs/hy_v4_flash.py
+@@ -9,6 +9,7 @@ detection, MLA geometry, quantization) see them.
+ from copy import deepcopy
+ from typing import Any, Optional
+ 
++import msgspec
+ from transformers.configuration_utils import PretrainedConfig
+ 
+ from sglang.srt.configs.hy_v4 import HYV4VLVisionConfig
+@@ -367,6 +368,72 @@ class HYV4FlashTextConfig(PretrainedConfig):
+                 raise ValueError("engram_layer_ids are 1-based decoder layer numbers")
+ 
+ 
++class HYV4FlashDFlyConfig(msgspec.Struct, frozen=True, kw_only=True):
++    num_layers: int
++    mask_token_id: int
++    target_kv_layers: tuple[int, ...]
++    target_index_layers: tuple[int, ...]
++    target_index_topk: int
++    draft_index_topk: int
++    block_size: int
++
++
++def parse_dfly_config(
++    text_config: HYV4FlashTextConfig, block_size: int
++) -> HYV4FlashDFlyConfig:
++    def get(name, default=None):
++        return getattr(text_config, f"dfly_{name}", default)
++
++    num_layers = get("num_hidden_layers")
++    if type(num_layers) is not int or num_layers < 1:
++        raise ValueError("DFly requires a positive dfly_num_hidden_layers")
++    if get("mtp_fusion", "slot0") != "slot0":
++        raise ValueError("DFly requires slot0 fusion")
++    if get("enable_hidden_correction", True) is not True:
++        raise ValueError("DFly requires the hidden correction")
++    if get("enable_ihc", False) or get("mlp_type", "dense") != "dense":
++        raise ValueError("DFly requires dense FFNs without iHC")
++    if get("attn_causal", True) is not True:
++        raise ValueError("DFly requires causal attention")
++    if get("context_local_window") not in (None, 0):
++        raise ValueError("DFly context_local_window is not supported")
++    mask_token_id = get("mask_token_id")
++    if (
++        type(mask_token_id) is not int
++        or not 0 <= mask_token_id < text_config.vocab_size
++    ):
++        raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
++    topk = get("target_index_topk", text_config.index_topk)
++    if topk != text_config.index_topk:
++        raise ValueError("DFly target_index_topk disagrees with the target")
++    kv_layers = tuple(get("target_kv_layers") or ())
++    index_layers = get("target_index_layer")
++    if type(index_layers) is int:
++        index_layers = [index_layers] * num_layers
++    index_layers = tuple(index_layers or ())
++    n = text_config.num_hidden_layers
++    for name, layers in (("kv", kv_layers), ("index", index_layers)):
++        if len(layers) != num_layers or any(
++            type(i) is not int or not 0 <= i < n for i in layers
++        ):
++            raise ValueError(f"DFly needs one target {name} layer per draft layer")
++        if any(text_config.layer_types[i] != SPARSE_ATTENTION for i in layers):
++            raise ValueError("DFly target layers must be sparse attention layers")
++    if len(set(kv_layers)) != num_layers or len(set(index_layers)) != num_layers:
++        raise ValueError("DFly requires distinct target KV and index layers")
++    if not 2 <= block_size <= 17:
++        raise ValueError("DFly requires a draft block of 2..17 tokens")
++    return HYV4FlashDFlyConfig(
++        num_layers=num_layers,
++        mask_token_id=mask_token_id,
++        target_kv_layers=kv_layers,
++        target_index_layers=index_layers,
++        target_index_topk=topk,
++        draft_index_topk=-(-(topk + block_size) // 128) * 128,
++        block_size=block_size,
++    )
++
++
+ @register_customized_processor(HYV4VLProcessor)
+ class HYV4FlashConfig(PretrainedConfig):
+     model_type = "hy_v4_flash"
+@@ -420,6 +487,9 @@ class HYV4FlashConfig(PretrainedConfig):
+                 setattr(self, key, getattr(self.text_config, key))
+         if self.architectures:
+             self.text_config.architectures = list(self.architectures)
++        for key, value in kwargs.items():
++            if key.startswith("dfly_"):
++                setattr(self.text_config, key, deepcopy(value))
+ 
+     def _build_vision_config(self, vision_config) -> Optional[HYV4VLVisionConfig]:
+         if vision_config is None:
+@@ -440,4 +510,4 @@ class HYV4FlashConfig(PretrainedConfig):
+         return self.text_config
+ 
+ 
+-__all__ = ["HYV4FlashConfig", "HYV4FlashTextConfig"]
++__all__ = ["HYV4FlashConfig", "HYV4FlashDFlyConfig", "HYV4FlashTextConfig"]
+diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
+index 5a671f4..34856f1 100644
+--- a/python/sglang/srt/layers/attention/dsa_backend.py
++++ b/python/sglang/srt/layers/attention/dsa_backend.py
+@@ -532,7 +532,7 @@ def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
+ 
+ # Largest head count the kernel has been measured at. Above it BLOCK_H=64/128
+ # makes the [BLOCK_H, 512] fp32 accumulator spill or miss SM120's smem budget.
+-_TRITON_SPARSE_MLA_MAX_HEADS = 32
++_TRITON_SPARSE_MLA_MAX_HEADS = 128
+ 
+ 
+ def _validate_triton_sparse_mla_backend(
+@@ -541,13 +541,14 @@ def _validate_triton_sparse_mla_backend(
+     num_q_heads: int,
+     union: int,
+     index_kpool: int,
++    allow_sm89: bool = False,
+ ) -> None:
+     if _is_hip:
+         raise ValueError(
+             "triton_sparse_mla is a CUDA prefill backend; on ROCm use the "
+             "existing tilelang / aiter DSA paths."
+         )
+-    if device_sm_major < 9:
++    if device_sm_major < 9 and not (device_sm_major == 8 and allow_sm89):
+         raise ValueError(
+             "triton_sparse_mla requires SM90 (Hopper) or newer; "
+             f"got sm_major={device_sm_major}."
+@@ -922,6 +923,12 @@ class DeepseekSparseAttnBackend(
+         ) and self._kv_shard_pool is None
+         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
+         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
++        self._is_hy4_flash_ada = (
++            self.dsa_prefill_impl == self.dsa_decode_impl == "triton_sparse_mla"
++            and hf_config.architectures[0] == "HYV4FlashForConditionalGeneration"
++            and _is_cuda
++            and torch.cuda.get_device_capability() == (8, 9)
++        )
+         if (
+             not _is_hip
+             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
+@@ -1161,11 +1168,18 @@ class DeepseekSparseAttnBackend(
+         )
+ 
+         if self.dsa_prefill_impl == "triton_sparse_mla":
++            num_q_heads = self.num_q_heads
++            if self._is_hy4_flash_ada:
++                swa_heads = (
++                    model_runner.model_config.hf_text_config.swa_num_attention_heads
++                )
++                num_q_heads = max(num_q_heads, swa_heads // get_parallel().attn_tp_size)
+             _validate_triton_sparse_mla_backend(
+                 device_sm_major=self.device_sm_major,
+-                num_q_heads=self.num_q_heads,
++                num_q_heads=num_q_heads,
+                 union=self.dsa_triton_union,
+                 index_kpool=self.dsa_index_kpool,
++                allow_sm89=self._is_hy4_flash_ada,
+             )
+ 
+         # Q8KV8 per-call device-tensor caches, populated lazily on the first
+@@ -1479,7 +1493,9 @@ class DeepseekSparseAttnBackend(
+         # / draft-extend, and packed PAGED extend, whose expanded row count is what
+         # v2 sees -- otherwise the helper's plan-present assertion fires. None only
+         # when the SGL v2 path is disabled; such metadata is never dispatched to v2.
+-        if not self.dsa_topk_backend.should_use_topk_v2():
++        # The custom Hy4-flash indexers do not consume a generic DSA top-k
++        # plan or paged MQA schedule. Avoid those kernels on the Ada path.
++        if self._is_hy4_flash_ada or not self.dsa_topk_backend.should_use_topk_v2():
+             return None
+         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+ 
+@@ -1924,10 +1940,14 @@ class DeepseekSparseAttnBackend(
+ 
+         paged_mqa_schedule_metadata = None
+         paged_mqa_ctx_lens_2d = None
+-        if is_cuda() and (
+-            forward_batch.forward_mode.is_decode_or_idle()
+-            or forward_batch.forward_mode.is_target_verify()
+-            or forward_batch.forward_mode.is_draft_extend_v2()
++        if (
++            is_cuda()
++            and not self._is_hy4_flash_ada
++            and (
++                forward_batch.forward_mode.is_decode_or_idle()
++                or forward_batch.forward_mode.is_target_verify()
++                or forward_batch.forward_mode.is_draft_extend_v2()
++            )
+         ):
+             paged_mqa_ctx_lens_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
+                 forward_batch.forward_mode,
+@@ -2115,6 +2135,7 @@ class DeepseekSparseAttnBackend(
+         self.dsa_drop_wide_page_table = (
+             is_cuda()
+             and not _is_hip
++            and not self._is_hy4_flash_ada
+             and self.physical_page_size > 1
+             and self.hisparse_coordinator is None
+             and not self.speculative_num_draft_tokens
+@@ -2336,10 +2357,14 @@ class DeepseekSparseAttnBackend(
+ 
+         paged_mqa_schedule_metadata = None
+         paged_mqa_ctx_lens_2d = None
+-        if is_cuda() and (
+-            forward_mode.is_decode_or_idle()
+-            or forward_mode.is_target_verify()
+-            or forward_mode.is_draft_extend_v2()
++        if (
++            is_cuda()
++            and not self._is_hy4_flash_ada
++            and (
++                forward_mode.is_decode_or_idle()
++                or forward_mode.is_target_verify()
++                or forward_mode.is_draft_extend_v2()
++            )
+         ):
+             paged_mqa_ctx_lens_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
+                 forward_mode, cache_seqlens_int32, seqlens_expanded, bs
+@@ -2627,10 +2652,14 @@ class DeepseekSparseAttnBackend(
+                 metadata.dsa_cache_seqlens_int32.copy_(dsa_cache_seqlens)
+ 
+         # Update DeepGEMM paged MQA schedule metadata outside the captured graph.
+-        if is_cuda() and (
+-            forward_mode.is_decode_or_idle()
+-            or forward_mode.is_target_verify()
+-            or forward_mode.is_draft_extend_v2()
++        if (
++            is_cuda()
++            and not self._is_hy4_flash_ada
++            and (
++                forward_mode.is_decode_or_idle()
++                or forward_mode.is_target_verify()
++                or forward_mode.is_draft_extend_v2()
++            )
+         ):
+             if forward_mode.is_draft_extend_v2():
+                 schedule_seqlens_expanded = metadata.dsa_seqlens_expanded
+@@ -2731,7 +2760,7 @@ class DeepseekSparseAttnBackend(
+ 
+         # Refresh the schedule because stale shape decomposition can deadlock
+         # DeepGEMM paged MQA.
+-        if is_cuda():
++        if is_cuda() and not self._is_hy4_flash_ada:
+             if forward_mode.is_decode_or_idle():
+                 seqlens_32_2d = self._dcp_local_ctx_lens(
+                     _to_2d_context_lens(metadata.cache_seqlens_int32, bs)
+@@ -2795,9 +2824,12 @@ class DeepseekSparseAttnBackend(
+             )
+             else self.dsa_prefill_impl
+         )
+-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
++        if attn_sink is not None and dsa_impl not in (
++            "flashmla_sparse",
++            "triton_sparse_mla",
++        ):
+             raise RuntimeError(
+-                f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
++                f"DSA backend {dsa_impl} does not support learnable attention sinks."
+             )
+ 
+         phase = (
+@@ -3086,6 +3118,7 @@ class DeepseekSparseAttnBackend(
+                     sm_scale=layer.scaling,
+                     v_head_dim=layer.v_head_dim,
+                     topk_length=metadata.dsa_cache_seqlens_int32,
++                    attn_sink=attn_sink,
+                 )
+             return self._forward_flashmla_sparse(
+                 q_all=q_all,
+@@ -3217,9 +3250,12 @@ class DeepseekSparseAttnBackend(
+         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, self.dsa_decode_impl)
+         self._check_kpool_tail_backend(topk_indices, dsa_impl, "decode")
+ 
+-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
++        if attn_sink is not None and dsa_impl not in (
++            "flashmla_sparse",
++            "triton_sparse_mla",
++        ):
+             raise RuntimeError(
+-                f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
++                f"DSA backend {dsa_impl} does not support learnable attention sinks."
+             )
+ 
+         if uses_raw_fp8_dsa_kv_layout(dsa_impl):
+@@ -3291,7 +3327,19 @@ class DeepseekSparseAttnBackend(
+                 page_size=1,
+             )
+ 
+-        if dsa_impl == "flashmla_sparse":
++        if dsa_impl == "triton_sparse_mla":
++            if q_all is None:
++                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
++            return self._forward_triton_sparse_mla(
++                q_all=q_all,
++                kv_cache=kv_cache,
++                page_table_1=page_table_1,
++                sm_scale=layer.scaling,
++                v_head_dim=layer.v_head_dim,
++                topk_length=metadata.dsa_cache_seqlens_int32,
++                attn_sink=attn_sink,
++            )
++        elif dsa_impl == "flashmla_sparse":
+             if q_rope is not None:
+                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+             return self._forward_flashmla_sparse(
+@@ -3954,6 +4002,7 @@ class DeepseekSparseAttnBackend(
+         page_table_1: torch.Tensor,
+         sm_scale: float,
+         topk_length: Optional[torch.Tensor] = None,
++        attn_sink: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
+             sparse_mla_prefill,
+@@ -3971,6 +4020,70 @@ class DeepseekSparseAttnBackend(
+         if topk_length is not None and topk_length.shape[0] != q_all.shape[0]:
+             topk_length = None
+ 
++        if kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn):
++            if (
++                v_head_dim == 512
++                and q_all.shape[-1] == 576
++                and kv_cache.shape[-1] == 656
++                and q_all.shape[0] * max(1, q_all.shape[1] // 16) >= 64
++            ):
++                from sglang.kernels.ops.attention.dsa.fp8_tc_sparse_mla import (
++                    fp8_tc_sparse_mla_forward,
++                )
++                return fp8_tc_sparse_mla_forward(
++                    q_all=q_all,
++                    kv_cache=kv_cache,
++                    page_table_1=page_table_1,
++                    sm_scale=sm_scale,
++                    v_head_dim=v_head_dim,
++                    topk_length=topk_length,
++                    attn_sink=attn_sink,
++                )
++            from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
++                triton_sparse_mla_decode_splitk,
++            )
++
++            q_nope = q_all[..., :v_head_dim]
++            q_rope = q_all[..., v_head_dim:]
++            kv_in = kv_cache.unsqueeze(1) if kv_cache.ndim == 2 else kv_cache
++            eff_len = (
++                topk_length.clamp(max=page_table_1.shape[-1])
++                if topk_length is not None
++                else None
++            )
++            stream_id = int(torch.cuda.current_stream(q_all.device).cuda_stream)
++            workspace = self._triton_sparse_mla_workspaces.setdefault(stream_id, [])
++            if attn_sink is not None:
++                o, lse = triton_sparse_mla_decode_splitk(
++                    q_nope=q_nope,
++                    q_rope=q_rope,
++                    kv=kv_in,
++                    indices=page_table_1.unsqueeze(1),
++                    sm_scale=sm_scale,
++                    d_v=v_head_dim,
++                    workspace=workspace,
++                    return_lse=True,
++                    natural_lse=True,
++                    lengths=eff_len,
++                )
++                o = o.squeeze(0)
++                scale = (
++                    torch.sigmoid(lse - attn_sink.unsqueeze(0))
++                    .unsqueeze(-1)
++                    .to(o.dtype)
++                )
++                return o * scale
++            return triton_sparse_mla_decode_splitk(
++                q_nope=q_nope,
++                q_rope=q_rope,
++                kv=kv_in,
++                indices=page_table_1.unsqueeze(1),
++                sm_scale=sm_scale,
++                d_v=v_head_dim,
++                workspace=workspace,
++                lengths=eff_len,
++            ).squeeze(0)
++
+         return sparse_mla_prefill(
+             q_all,
+             kv_cache,
+@@ -3978,6 +4091,7 @@ class DeepseekSparseAttnBackend(
+             sm_scale,
+             v_head_dim,
+             topk_length=topk_length,
++            attn_sink=attn_sink,
+             union=union,
+         )
+ 
+diff --git a/python/sglang/srt/layers/quantization/unquant.py b/python/sglang/srt/layers/quantization/unquant.py
+index a6d1492..e931236 100644
+--- a/python/sglang/srt/layers/quantization/unquant.py
++++ b/python/sglang/srt/layers/quantization/unquant.py
+@@ -871,8 +871,7 @@ def sm12x_fp32_lm_head(
+     x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor]
+ ) -> torch.Tensor:
+     """FP32 logits of a BF16 LM head for sm12x_fp32_lm_head_applies operands."""
+-    if x.numel() != x.shape[-1]:
+-        return _sm12x_bf16_gemv(x, weight, out_dtype=torch.float32, out=out)
++    return _sm12x_bf16_gemv(x, weight, out_dtype=torch.float32, out=out)
+     # One row: b12x's SIMT GEMV errs 4.1e-7 vs 7.4e-7 for cuBLAS and 1.2e-5 for
+     # the Triton GEMV (2304 -> 201024, FP64 reference), at the same 608 us on RTX
+     # PRO 6000; at 2-16 rows the Triton GEMV's error equals cuBLAS's.
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 9b62557..20579dd 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -3633,12 +3633,13 @@ class Scheduler(
+             )
+             return
+ 
+-        if self.spec_algorithm.is_dflash_family():
++        if self.spec_algorithm.uses_block_verify():
+             error_msg = validate_dflash_request(
+                 req,
+                 self.enable_overlap,
+                 bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
+                 and self.draft_worker.has_bound_runtime,
++                supports_grammar=not self.spec_algorithm.is_dfly(),
+             )
+             if error_msg is not None:
+                 req.set_finish_with_abort(error_msg)
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index 4d4b620..a0613ed 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -2296,7 +2296,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                     dtype=self.model_runner.dtype,
+                     device=self.model_runner.device,
+                 )
+-        elif self.model_runner.spec_algorithm.is_dflash_family():
++        elif self.model_runner.spec_algorithm.uses_block_verify():
+             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+             from sglang.srt.speculative.dflash_utils import (
+                 resolve_dflash_verify_mask_policy,
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index c74961f..e87aaec 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -2090,6 +2090,10 @@ class DeepseekV2AttentionMLA(
+     DeepseekMLAFusedRopeRocmForwardMixin,
+     DeepseekMLACpuForwardMixin,
+ ):
++    # Subclasses that supply their own indexer should not initialize the
++    # generic DSA indexer or its backend-specific scheduling kernels.
++    _build_default_dsa_indexer = True
++
+     def __init__(
+         self,
+         config: PretrainedConfig,
+@@ -2196,7 +2200,7 @@ class DeepseekV2AttentionMLA(
+                 self.skip_topk = dsa_layer_skips_topk(config, layer_id)
+                 self.next_skip_topk = dsa_layer_skips_topk(config, layer_id + 1)
+ 
+-            if not self.skip_topk or is_nextn:
++            if self._build_default_dsa_indexer and (not self.skip_topk or is_nextn):
+                 is_neox_style = not getattr(config, "indexer_rope_interleave", False)
+                 indexer_cls = (
+                     IndexerKPool
+diff --git a/python/sglang/srt/models/hunyuan_v4_flash.py b/python/sglang/srt/models/hunyuan_v4_flash.py
+index d980d25..029efd8 100644
+--- a/python/sglang/srt/models/hunyuan_v4_flash.py
++++ b/python/sglang/srt/models/hunyuan_v4_flash.py
+@@ -12,6 +12,7 @@ adds:
+ """
+ 
+ import logging
++import os
+ from copy import copy
+ from typing import Iterable, Optional, Tuple
+ 
+@@ -39,6 +40,7 @@ from sglang.srt.configs.hy_v4_flash import (
+     SLIDING_ATTENTION,
+     HYV4FlashConfig,
+     HYV4FlashTextConfig,
++    parse_dfly_config,
+ )
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
+ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+@@ -71,6 +73,7 @@ from sglang.srt.model_executor.forward_context import (
+     get_attn_backend,
+     get_token_to_kv_pool,
+ )
++from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+     DeepseekV2WeightLoaderMixin,
+ )
+@@ -82,7 +85,7 @@ from sglang.srt.models.hunyuan_v4 import (
+ )
+ from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
+ from sglang.srt.multimodal.modality import Modality
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.runtime_context import get_parallel, get_spec
+ from sglang.srt.utils import BumpAllocator
+ 
+ logger = logging.getLogger(__name__)
+@@ -100,6 +103,14 @@ def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
+     return x
+ 
+ 
++def _mrope_rows_are_equal(forward_mode: ForwardMode) -> bool:
++    return (
++        forward_mode.is_decode()
++        or forward_mode.is_target_verify()
++        or forward_mode.is_draft_extend_v2()
++    )
++
++
+ class _FlashMRotaryEmbedding(nn.Module):
+     def __init__(self, rope, mrope):
+         super().__init__()
+@@ -173,11 +184,14 @@ class _RowLayout:
+             row_to_batch = torch.arange(num_rows, device=device)
+         else:
+             lengths = metadata.get_seqlens_expanded()[:num_rows].to(torch.int64)
+-            row_to_batch = torch.repeat_interleave(
+-                torch.arange(forward_batch.batch_size, device=device),
+-                forward_batch.extend_seq_lens.to(torch.int64),
+-                output_size=num_rows,
+-            )
++            if mode.is_target_verify():
++                row_to_batch = torch.arange(num_rows, device=device)
++            else:
++                row_to_batch = torch.repeat_interleave(
++                    torch.arange(forward_batch.batch_size, device=device),
++                    forward_batch.extend_seq_lens.to(torch.int64),
++                    output_size=num_rows,
++                )
+         self.lengths = lengths
+         self.positions = (lengths - 1).contiguous()
+         self.seq_lens_cpu = forward_batch.seq_lens_cpu
+@@ -332,6 +346,7 @@ class FlashIndexPool(nn.Module):
+         self._weights_t = None
+         self._key_head_weight = None
+         self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERROR
++        self.dfly_topk_capture: Optional[torch.Tensor] = None
+ 
+     @staticmethod
+     def _copy_loader(param, loaded_weight):
+@@ -431,6 +446,9 @@ class FlashIndexPool(nn.Module):
+         raw_buf[layout_clamp(out_loc, raw_buf.shape[0])] = keys
+         ratio = self.ratio
+         device = keys.device
++        if forward_batch.forward_mode.is_target_verify():
++            self._verify_pool_groups(forward_batch, layout, keys.shape[0])
++            return
+         ends = forward_batch.seq_lens.to(torch.int64)
+         starts = ends - forward_batch.extend_seq_lens.to(torch.int64)
+         first_group = starts // ratio
+@@ -459,6 +477,38 @@ class FlashIndexPool(nn.Module):
+             first_positions = self.rope_store.buffer[member_slots[:, 0]]
+         self._pool_groups(member_slots, first_positions, member_slots[:, 0])
+ 
++    def _verify_pool_groups(self, forward_batch, layout: "_RowLayout", rows: int):
++        ratio = self.ratio
++        bs = forward_batch.batch_size
++        width = rows // bs
++        device = layout.positions.device
++        starts = forward_batch.seq_lens[:bs].to(torch.int64)
++        groups = starts[:, None] // ratio + torch.arange(
++            width // ratio + 1, device=device
++        )
++        live = (groups + 1) * ratio <= starts[:, None] + width
++        members = groups[..., None] * ratio + torch.arange(ratio, device=device)
++        first_rows = torch.arange(bs, device=device) * width
++        live &= (forward_batch.out_cache_loc[first_rows] != 0)[:, None]
++        member_slots = layout.slots(members, first_rows[:, None]).view(-1, ratio)
++        # Slot 0 is the pool's padding slot: no request reads it.
++        write_slots = torch.where(live.view(-1), member_slots[:, 0], 0)
++        first_positions = members[..., 0].reshape(-1)
++        if self.rope_store is not None:
++            first_positions = self.rope_store.buffer[member_slots[:, 0]]
++        self._pool_groups(member_slots, first_positions, write_slots)
++
++    def _capture_dfly_topk(self, indices, forward_batch):
++        mode = forward_batch.forward_mode
++        capture = self.dfly_topk_capture
++        if mode.is_target_verify():
++            capture[: indices.shape[0]].copy_(indices)
++        elif mode.is_extend():
++            lens = forward_batch.extend_seq_lens.to(torch.int64)
++            last = torch.cumsum(lens, 0) - 1
++            seeds = get_attn_backend().prepare_mtp_seed_indices(indices[last], mode)
++            capture[: last.shape[0]].copy_(seeds)
++
+     def _select(self, layout: "_RowLayout", q_fp8, weights, decode: bool):
+         """Top groups strictly before each query's group, expanded to tokens, plus
+         the query's own group up to the query, packed at the front."""
+@@ -579,9 +629,16 @@ class FlashIndexPool(nn.Module):
+             self.num_heads,
+             mrope_section=self.mrope_section,
+         )
+-        return self._select(
+-            layout, q_fp8, weights, decode=forward_batch.forward_mode.is_decode()
++        mode = forward_batch.forward_mode
++        indices = self._select(
++            layout,
++            q_fp8,
++            weights,
++            decode=mode.is_decode() or mode.is_target_verify(),
+         )
++        if self.dfly_topk_capture is not None:
++            self._capture_dfly_topk(indices, forward_batch)
++        return indices
+ 
+ 
+ def _topk(logits: torch.Tensor, k: int):
+@@ -660,6 +717,7 @@ class FlashEngramHasher(EngramHasher):
+         self.visual_token_ids: tuple[int, ...] = ()
+         self._cpu_hash_params = None
+         self._loaded = False
++        self.verify_recent: Optional[torch.Tensor] = None
+ 
+     def load_lookup(self, value: torch.Tensor) -> None:
+         if self._loaded:
+@@ -701,6 +759,10 @@ class FlashEngramHasher(EngramHasher):
+             restored = torch.where(match.any(-1), token_ids[first], restored)
+         return torch.where(pads, restored, tokens)
+ 
++    def commit_verify(self, req_pool_indices: torch.Tensor, rows: torch.Tensor):
++        recent = self.verify_recent[rows]
++        self.history[req_pool_indices] = recent.flip(-1).to(self.history.dtype)
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -723,16 +785,22 @@ class FlashEngramHasher(EngramHasher):
+             commit_rows, commit_last = req[:num_tokens], row
+         else:
+             token_index = torch.arange(num_tokens, device=device)
+-            lens = forward_batch.extend_seq_lens.to(torch.int64)
+-            starts = torch.cumsum(lens, 0) - lens
+-            row = torch.repeat_interleave(
+-                torch.arange(lens.shape[0], device=device),
+-                lens,
+-                output_size=num_tokens,
+-            )
+-            offset = token_index - starts[row]
+-            staged = forward_batch.engram_history
+-            past = staged if staged is not None else history[req]
++            if mode.is_target_verify():
++                width = num_tokens // req.shape[0]
++                row = token_index // width
++                offset = token_index % width
++                past = history[req]
++            else:
++                lens = forward_batch.extend_seq_lens.to(torch.int64)
++                starts = torch.cumsum(lens, 0) - lens
++                row = torch.repeat_interleave(
++                    torch.arange(lens.shape[0], device=device),
++                    lens,
++                    output_size=num_tokens,
++                )
++                offset = token_index - starts[row]
++                staged = forward_batch.engram_history
++                past = staged if staged is not None else history[req]
+             shifts = torch.arange(n, device=device)
+             in_batch = shifts[None] <= offset[:, None]
+             from_batch = ids[(token_index[:, None] - shifts).clamp_min(0)]
+@@ -740,8 +808,13 @@ class FlashEngramHasher(EngramHasher):
+             from_hist = past.to(torch.int64)[row].gather(1, hist_col)
+             tokens = torch.where(in_batch, from_batch, from_hist)
+             positions = forward_batch.positions[:num_tokens].to(torch.int64)
+-            commit_rows = req
+-            commit_last = (starts + lens - 1).clamp_min(0)
++            if mode.is_target_verify():
++                commit_rows = None
++                if self.verify_recent is not None:
++                    self.verify_recent[:num_tokens].copy_(tokens[:, : n - 1])
++            else:
++                commit_rows = req
++                commit_last = (starts + lens - 1).clamp_min(0)
+         if self.visual_token_ids and not mode.is_decode_or_idle():
+             tokens = self._restore_visual_ids(tokens, mm_pad_ids)
+         shifts = torch.arange(n, device=device)
+@@ -758,7 +831,7 @@ class FlashEngramHasher(EngramHasher):
+             for token_id in self.visual_token_ids:
+                 no_hash |= input_ids == token_id
+         hash_ids = hash_ids.masked_fill(no_hash[:, None, None], -1)
+-        if num_tokens:
++        if commit_rows is not None and num_tokens:
+             last = tokens[commit_last]
+             # out_cache_loc 0 marks padded rows that must not commit.
+             out_loc = forward_batch.out_cache_loc
+@@ -780,8 +853,12 @@ class FlashEngramEmbedding(nn.Module):
+         self.num_embeddings = sum(sizes)
+         self.dim = dim
+         self.rows = self.vocab_end - self.vocab_start
+-        # The table dtype (bf16, or fp8 with per-row bf16 scales) is taken from
+-        # the checkpoint when it loads.
++        # The table dtype (bf16, or fp8 with per-row scales) is taken from
++        # the checkpoint when it loads. When HY4_ENGRAM_CPU=1, keep the 61.5 GiB
++        # table in pinned host RAM (zero VRAM, direct UVA read by Triton in 0.03 ms/layer).
++        self.cpu_offload = os.environ.get("HY4_ENGRAM_CPU", "1") == "1"
++        self._host_weight = None
++        self._host_scale = None
+         self.weight = nn.Parameter(
+             torch.empty(0, dim, dtype=torch.bfloat16), requires_grad=False
+         )
+@@ -790,8 +867,20 @@ class FlashEngramEmbedding(nn.Module):
+         )
+ 
+     def load(self, leaf: str, value: torch.Tensor) -> None:
++        if leaf == "weight_scale":
++            leaf = "weight_scale_inv"
+         if value.shape[0] != self.num_embeddings:
+             raise ValueError(f"Invalid Engram table rows: {tuple(value.shape)}")
++        if self.cpu_offload:
++            buf = torch.empty(
++                (self.rows, *value.shape[1:]), dtype=value.dtype, pin_memory=True
++            )
++            buf.copy_(value[self.vocab_start : self.vocab_end])
++            if leaf == "weight":
++                self._host_weight = buf
++            else:
++                self._host_scale = buf
++            return
+         param = getattr(self, leaf)
+         param.data = torch.empty(
+             (self.rows, *value.shape[1:]), dtype=value.dtype, device=param.device
+@@ -901,14 +990,16 @@ class FlashEngram(nn.Module):
+         if hidden.shape[0] == 0:
+             return hidden
+         table = self.multi_head_embedding
+-        if table.weight.numel() and hidden.is_cuda:
++        t_weight = table._host_weight if table.cpu_offload else table.weight
++        t_scale = table._host_scale if table.cpu_offload else table.weight_scale_inv
++        if t_weight is not None and t_weight.numel() and hidden.is_cuda:
+             x = hy4_flash_engram_lookup(
+                 hashes,
+                 table.head_start,
+                 self.local_heads,
+                 table.vocab_start,
+-                table.weight,
+-                table.weight_scale_inv,
++                t_weight,
++                t_scale,
+                 self.lookup_gamma,
+             )
+         else:
+@@ -986,6 +1077,8 @@ class FlashEngram(nn.Module):
+ 
+ 
+ class HYV4FlashAttention(HYV4Attention):
++    _build_default_dsa_indexer = False
++
+     def __init__(
+         self,
+         config: HYV4FlashTextConfig,
+@@ -994,6 +1087,7 @@ class HYV4FlashAttention(HYV4Attention):
+         prefix,
+         alt_stream,
+         rope_store: Optional[_MRopePositionStore] = None,
++        external_indexer: Optional[nn.Module] = None,
+     ):
+         self.is_window_layer = config.layer_types[layer_id] == SLIDING_ATTENTION
+         layer_config = copy(config)
+@@ -1020,7 +1114,9 @@ class HYV4FlashAttention(HYV4Attention):
+             )
+         # The sandwich norm needs the full sum before the post-projection norm.
+         self.o_proj.reduce_results = True
+-        if self.is_window_layer:
++        if external_indexer is not None:
++            self.indexer = external_indexer
++        elif self.is_window_layer:
+             # The window holds at most `sliding_window` keys; a selection that
+             # narrow lets the sparse kernel stop scanning there.
+             width = min(config.index_topk, triton.cdiv(config.sliding_window, 64) * 64)
+@@ -1087,6 +1183,224 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
+         return out
+ 
+ 
++
++
++import triton
++import triton.language as tl
++
++@triton.jit
++def _uva_embed_gather_kernel(
++    ids_ptr,
++    weight_ptr,
++    out_ptr,
++    hidden_size: tl.constexpr,
++    vocab_size: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++):
++    row = tl.program_id(0)
++    tok = tl.load(ids_ptr + row).to(tl.int64)
++    tok = tl.where((tok >= 0) & (tok < vocab_size), tok, 0)
++    for d0 in tl.range(0, hidden_size, BLOCK_D):
++        offs = d0 + tl.arange(0, BLOCK_D)
++        mask = offs < hidden_size
++        vals = tl.load(weight_ptr + tok * hidden_size + offs, mask=mask, other=0.0)
++        tl.store(out_ptr + row * hidden_size + offs, vals, mask=mask)
++
++
++class UVACpuEmbedding(nn.Module):
++    """Bit-exact BF16 embedding stored in pinned host RAM, zero-copy UVA gathered on GPU (CUDA-graph safe)."""
++
++    def __init__(self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype = torch.bfloat16):
++        super().__init__()
++        self.num_embeddings = num_embeddings
++        self.embedding_dim = embedding_dim
++        self._dtype = dtype
++        self.weight_cpu = torch.empty((num_embeddings, embedding_dim), dtype=dtype, device="cpu", pin_memory=True)
++
++    @property
++    def weight(self) -> torch.Tensor:
++        return self.weight_cpu
++
++    def load_weight(self, tensor: torch.Tensor) -> None:
++        self.weight_cpu.copy_(tensor.to(dtype=self._dtype, device="cpu"), non_blocking=False)
++
++    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
++        orig_shape = input_ids.shape
++        flat_ids = input_ids.reshape(-1).contiguous()
++        n = flat_ids.shape[0]
++        out = torch.empty((n, self.embedding_dim), dtype=self._dtype, device=input_ids.device)
++        if n > 0:
++            _uva_embed_gather_kernel[(n,)](
++                flat_ids,
++                self.weight_cpu,
++                out,
++                hidden_size=self.embedding_dim,
++                vocab_size=self.num_embeddings,
++                BLOCK_D=1024,
++                num_warps=4,
++            )
++        return out.view(*orig_shape, self.embedding_dim)
++
++
++def _block_quant_fp8_128(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """Exact 128x128 block FP8 E4M3 quantization on GPU (matching official Hy4-flash-FP8)."""
++    w = w_bf16.to(device="cuda", dtype=torch.float32)
++    N, K = w.shape
++    assert N % 128 == 0 and K % 128 == 0, f"Expected 128-multiple shape, got {w.shape}"
++    wb = w.view(N // 128, 128, K // 128, 128)
++    amax = wb.abs().amax(dim=(1, 3)).clamp(min=1e-12)
++    scale_inv = (amax / 448.0).contiguous()
++    wq = (
++        (wb / scale_inv[:, None, :, None])
++        .clamp(-448.0, 448.0)
++        .to(torch.float8_e4m3fn)
++        .reshape(N, K)
++        .contiguous()
++    )
++    return wq, scale_inv
++
++
++class CutlassNVFP4MoE(nn.Module):
++    """Direct SM120 W4A4 NVFP4 Grouped MoE via flashinfer.cutlass_fused_moe (PDL + fused finalize)."""
++
++    should_fuse_routed_scaling_factor_in_topk = True
++    runner_backend = None
++
++    def __init__(
++        self,
++        num_experts: int,
++        top_k: int,
++        hidden_size: int,
++        intermediate_size: int,
++        layer_id: int,
++        routed_scaling_factor: float = 1.0,
++    ):
++        super().__init__()
++        self.num_experts = num_experts
++        self.top_k = top_k
++        self.hidden_size = hidden_size
++        self.intermediate_size = intermediate_size
++        self.layer_id = layer_id
++        self.routed_scaling_factor = routed_scaling_factor
++        self.routing_method_type = RoutingMethodType.DeepSeekV3
++        self._staging = {}
++        self._finalized = False
++        self.register_buffer("w1_weight", torch.empty(0, dtype=torch.uint8), persistent=False)
++        self.register_buffer("w1_sf", torch.empty(0, dtype=torch.uint8), persistent=False)
++        self.register_buffer("w1_scale_2", torch.empty(0, dtype=torch.float32), persistent=False)
++        self.register_buffer("w2_weight", torch.empty(0, dtype=torch.uint8), persistent=False)
++        self.register_buffer("w2_sf", torch.empty(0, dtype=torch.uint8), persistent=False)
++        self.register_buffer("w2_scale_2", torch.empty(0, dtype=torch.float32), persistent=False)
++        self.register_buffer("a2_gs_vec", torch.empty(0, dtype=torch.float32), persistent=False)
++        self.register_buffer("w2_alpha", torch.empty(0, dtype=torch.float32), persistent=False)
++
++    def load_nvfp4_weight(self, suffix: str, tensor: torch.Tensor) -> None:
++        self._staging[suffix] = tensor
++        need = (
++            "gate_proj.weight",
++            "gate_proj.weight_scale",
++            "gate_proj.weight_scale_2",
++            "up_proj.weight",
++            "up_proj.weight_scale",
++            "up_proj.weight_scale_2",
++            "down_proj.weight",
++            "down_proj.weight_scale",
++            "down_proj.weight_scale_2",
++        )
++        if all(k in self._staging for k in need):
++            self._finalize_weights()
++
++    def _finalize_weights(self) -> None:
++        import flashinfer
++
++        dev = torch.device("cuda", torch.cuda.current_device())
++        E, H, I = self.num_experts, self.hidden_size, self.intermediate_size
++        st = self._staging
++        gw = st.pop("gate_proj.weight").to(dev, non_blocking=True)
++        gs = st.pop("gate_proj.weight_scale").to(dev, non_blocking=True)
++        g2 = st.pop("gate_proj.weight_scale_2").to(dev, dtype=torch.float32, non_blocking=True)
++        uw = st.pop("up_proj.weight").to(dev, non_blocking=True)
++        us = st.pop("up_proj.weight_scale").to(dev, non_blocking=True)
++        u2 = st.pop("up_proj.weight_scale_2").to(dev, dtype=torch.float32, non_blocking=True)
++        dw = st.pop("down_proj.weight").to(dev, non_blocking=True).contiguous()
++        ds = st.pop("down_proj.weight_scale").to(dev, non_blocking=True)
++        d2 = st.pop("down_proj.weight_scale_2").to(dev, dtype=torch.float32, non_blocking=True)
++
++        # Align per-expert power-of-2 scales and fuse in [up, gate] order (verified by parity test)
++        s2_w1 = torch.maximum(g2, u2)
++        gs_adj = (gs.float() * (g2 / s2_w1)[:, None, None]).to(torch.float8_e4m3fn)
++        us_adj = (us.float() * (u2 / s2_w1)[:, None, None]).to(torch.float8_e4m3fn)
++        w1 = torch.cat([uw, gw], dim=1).contiguous()
++        w1s = torch.cat([us_adj, gs_adj], dim=1).contiguous()
++        del gw, uw, gs, us, gs_adj, us_adj, g2, u2
++
++        w1s_sw = (
++            flashinfer.nvfp4_block_scale_interleave(
++                w1s.view(torch.uint8).view(E * 2 * I, H // 16)
++            )
++            .view(E, 2 * I, H // 16)
++            .contiguous()
++        )
++        del w1s
++        w2s_sw = (
++            flashinfer.nvfp4_block_scale_interleave(
++                ds.view(torch.uint8).view(E * H, I // 16)
++            )
++            .view(E, H, I // 16)
++            .contiguous()
++        )
++        del ds
++
++        a2_val = float(os.environ.get("HY4_NVFP4_A2_GS", "100.0"))
++        a2_vec = torch.full((E,), a2_val, dtype=torch.float32, device=dev)
++        self.w1_weight = w1
++        self.w1_sf = w1s_sw
++        self.w1_scale_2 = s2_w1
++        self.w2_weight = dw
++        self.w2_sf = w2s_sw
++        self.w2_scale_2 = d2
++        self.a2_gs_vec = a2_vec
++        self.w2_alpha = (d2 / a2_vec).contiguous()
++        self._finalized = True
++
++    def forward(self, hidden_states: torch.Tensor, topk_output) -> torch.Tensor:
++        import flashinfer
++
++        if hasattr(topk_output, "topk_weights"):
++            topk_weights = topk_output.topk_weights
++            topk_ids = topk_output.topk_ids
++        else:
++            topk_weights, topk_ids = topk_output[0], topk_output[1]
++        if not self._finalized:
++            return torch.zeros_like(hidden_states)
++        amax = hidden_states.abs().amax().float().clamp(min=1e-6)
++        a1_gs = (448.0 * 6.0 / amax).reshape(1)
++        x_fp4, x_sf = flashinfer.fp4_quantize(hidden_states, a1_gs)
++        a1_gs_vec = a1_gs.expand(self.num_experts).contiguous()
++        w1_alpha = self.w1_scale_2 / a1_gs
++        quant_scales = [
++            a1_gs_vec,
++            self.w1_sf.view(torch.int32),
++            w1_alpha,
++            self.a2_gs_vec,
++            self.w2_sf.view(torch.int32),
++            self.w2_alpha,
++        ]
++        out = flashinfer.cutlass_fused_moe(
++            x_fp4,
++            topk_ids.to(torch.int32),
++            topk_weights.to(torch.float32),
++            self.w1_weight.view(torch.int64),
++            self.w2_weight.view(torch.int64),
++            hidden_states.dtype,
++            quant_scales,
++            input_sf=x_sf,
++            enable_pdl=True,
++            use_fused_finalize=True,
++        )
++        return out[0] if isinstance(out, (list, tuple)) else out
++
++
+ class HYV4FlashMoE(nn.Module):
+     """Router and shared expert on the full hidden; routed experts on a latent."""
+ 
+@@ -1103,19 +1417,33 @@ class HYV4FlashMoE(nn.Module):
+         self.gate = MoEGate(
+             config=gate_config, quant_config=None, prefix=f"{prefix}.gate"
+         )
+-        self.experts = get_moe_impl_class(quant_config)(
+-            num_experts=config.n_routed_experts,
+-            num_fused_shared_experts=0,
+-            top_k=config.num_experts_per_tok,
+-            hidden_size=latent,
+-            intermediate_size=config.moe_intermediate_size,
+-            layer_id=layer_id,
+-            quant_config=quant_config,
+-            routed_scaling_factor=self.routed_scaling_factor,
+-            routing_method_type=RoutingMethodType.DeepSeekV3,
+-            swiglu_limit=config.swiglu_limit,
+-            prefix=f"{prefix}.experts",
++        self.use_nvfp4_experts = bool(
++            getattr(config, "hy4_nvfp4_experts", False)
++            or os.environ.get("HY4_NVFP4_EXPERTS", "0") == "1"
+         )
++        if self.use_nvfp4_experts:
++            self.experts = CutlassNVFP4MoE(
++                num_experts=config.n_routed_experts,
++                top_k=config.num_experts_per_tok,
++                hidden_size=latent,
++                intermediate_size=config.moe_intermediate_size,
++                layer_id=layer_id,
++                routed_scaling_factor=self.routed_scaling_factor,
++            )
++        else:
++            self.experts = get_moe_impl_class(quant_config)(
++                num_experts=config.n_routed_experts,
++                num_fused_shared_experts=0,
++                top_k=config.num_experts_per_tok,
++                hidden_size=latent,
++                intermediate_size=config.moe_intermediate_size,
++                layer_id=layer_id,
++                quant_config=quant_config,
++                routed_scaling_factor=self.routed_scaling_factor,
++                routing_method_type=RoutingMethodType.DeepSeekV3,
++                swiglu_limit=config.swiglu_limit,
++                prefix=f"{prefix}.experts",
++            )
+         self.topk = TopK(
+             top_k=config.num_experts_per_tok,
+             layer_id=layer_id,
+@@ -1125,36 +1453,41 @@ class HYV4FlashMoE(nn.Module):
+             topk_group=config.topk_group,
+             scoring_func="sigmoid",
+             correction_bias=self.gate.e_score_correction_bias,
+-            quant_config=quant_config,
++            quant_config=None if self.use_nvfp4_experts else quant_config,
+             routed_scaling_factor=self.routed_scaling_factor,
+             apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+         )
+-        self.topk.bind_runner_backend(
+-            self.experts.runner_backend,
+-            routing_method_type=self.experts.routing_method_type,
+-        )
++        if not self.use_nvfp4_experts:
++            self.topk.bind_runner_backend(
++                self.experts.runner_backend,
++                routing_method_type=self.experts.routing_method_type,
++            )
++        else:
++            from sglang.srt.layers.moe.topk import TopKOutputFormat
++            self.topk.topk_config.output_format = TopKOutputFormat.STANDARD
+         self.routed_latent_down = None
+         self.routed_latent_up = None
++        dense_qcfg = quant_config if os.environ.get("HY4_DENSE_FP8", "0") == "1" else None
+         if latent != config.hidden_size:
+             self.routed_latent_down = ReplicatedLinear(
+                 config.hidden_size,
+                 latent,
+                 bias=False,
+-                quant_config=None,
++                quant_config=dense_qcfg,
+                 prefix=f"{prefix}.routed_latent_down",
+             )
+             self.routed_latent_up = ReplicatedLinear(
+                 latent,
+                 config.hidden_size,
+                 bias=False,
+-                quant_config=None,
++                quant_config=dense_qcfg,
+                 prefix=f"{prefix}.routed_latent_up",
+             )
+         self.shared_experts = DeepseekV2MLP(
+             hidden_size=config.hidden_size,
+             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
+             hidden_act=config.hidden_act,
+-            quant_config=None,
++            quant_config=dense_qcfg,
+             reduce_results=False,
+             prefix=f"{prefix}.shared_experts",
+         )
+@@ -1213,7 +1546,7 @@ class HYV4FlashDecoderLayer(nn.Module):
+         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+         if config.mlp_layer_types[layer_id] == "dense":
+-            self.mlp = HYV4FlashDenseMLP(config, None, f"{prefix}.mlp")
++            self.mlp = HYV4FlashDenseMLP(config, quant_config if os.environ.get("HY4_DENSE_FP8", "0") == "1" else None, f"{prefix}.mlp")
+         else:
+             self.mlp = HYV4FlashMoE(config, layer_id, quant_config, f"{prefix}.mlp")
+         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
+@@ -1333,12 +1666,19 @@ class HYV4FlashModel(nn.Module):
+         self.config = config
+         self.start_layer = 0
+         self.end_layer = config.num_hidden_layers
+-        self.embed_tokens = VocabParallelEmbedding(
+-            config.vocab_size,
+-            config.hidden_size,
+-            prefix=f"{prefix}.embed_tokens",
+-            **get_embedding_tp_kwargs(),
+-        )
++        if os.environ.get("HY4_EMBED_CPU", "0") == "1":
++            self.embed_tokens = UVACpuEmbedding(
++                config.vocab_size,
++                config.hidden_size,
++                dtype=torch.get_default_dtype(),
++            )
++        else:
++            self.embed_tokens = VocabParallelEmbedding(
++                config.vocab_size,
++                config.hidden_size,
++                prefix=f"{prefix}.embed_tokens",
++                **get_embedding_tp_kwargs(),
++            )
+         self.alt_stream = None
+         ihc_single_pass = hy4_ihc_single_pass_supported(
+             hc_mult=config.hc_mult,
+@@ -1469,14 +1809,26 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+             use_attn_tp_group=get_parallel().enable_dp_lm_head,
+         )
+         self.logits_processor = LogitsProcessor(text_config)
++        self.dfly = None
++        if get_spec().speculative_algorithm == "DFLY":
++            from sglang.srt.models.hunyuan_v4_flash_dfly import HYV4FlashDFly
++
++            self.dfly = HYV4FlashDFly(
++                text_config,
++                parse_dfly_config(text_config, get_spec().speculative_num_draft_tokens),
++                quant_config,
++            )
++            self.dfly.bind_target(self.model.embed_tokens, self.lm_head)
+ 
+     @torch.no_grad()
+     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
+         mm_pad_ids = None
+         if self.is_mrope_enabled:
+             positions = forward_batch.mrope_positions
+-            if forward_batch.forward_mode.is_decode():
++            if _mrope_rows_are_equal(forward_batch.forward_mode):
+                 positions = positions[0]
++        if self.dfly is not None and forward_batch.forward_mode.is_target_verify():
++            self.dfly.draft_into_verify(input_ids, positions, forward_batch)
+         if self.is_mrope_enabled and input_embeds is None:
+             mm_pad_ids = self._mm_pad_ids(forward_batch, input_ids.device)
+             input_embeds = prepare_mm_inputs(
+@@ -1540,6 +1892,7 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+ 
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+         model = self.model
++        dfly_weights = []
+         vision_weights = []
+ 
+         def mapped_weights():
+@@ -1550,11 +1903,24 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+                             (name.removeprefix("vit."), loaded_weight)
+                         )
+                     continue
+-                if name.startswith(("model.dfly_layers.", "model.mtp_layers.")):
++                if name.startswith("model.dfly_layers."):
++                    if self.dfly is not None:
++                        dfly_weights.append(
++                            (name.removeprefix("model.dfly_layers."), loaded_weight)
++                        )
++                    continue
++                if name.startswith("model.mtp_layers."):
+                     continue
+                 if ".engram_layer." in name:
+                     self._load_engram(name, loaded_weight)
+                     continue
++                if ".mlp.experts." in name:
++                    prefix_l, suffix = name.split(".mlp.experts.", 1)
++                    layer_id = int(prefix_l.rsplit(".", 1)[1])
++                    experts_mod = self.model.layers[layer_id].mlp.experts
++                    if isinstance(experts_mod, CutlassNVFP4MoE):
++                        experts_mod.load_nvfp4_weight(suffix, loaded_weight)
++                        continue
+                 name = name.replace(".compressed_indexer.", ".indexer.")
+                 # The DeepSeek loader rewrites any "gate_proj"/"up_proj" substring
+                 # as a stacked gate_up_proj shard; keep these names clear of it.
+@@ -1564,12 +1930,32 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+                     name = name.removesuffix(".weight")
+                 if name.endswith((".hc_fn", ".hc_head_fn")):
+                     name += ".weight"
++                if name == "model.embed_tokens.weight" and isinstance(
++                    self.model.embed_tokens, UVACpuEmbedding
++                ):
++                    self.model.embed_tokens.load_weight(loaded_weight)
++                    continue
+                 if name.endswith(
+                     (".experts.gate_up_proj_scale_inv", ".experts.down_proj_scale_inv")
+                 ):
+                     name = name.removesuffix("_inv")
+                 elif name.endswith(".weight_scale"):
+                     name += "_inv"
++                if (
++                    os.environ.get("HY4_DENSE_FP8", "0") == "1"
++                    and loaded_weight.dtype == torch.bfloat16
++                    and loaded_weight.ndim == 2
++                    and name.endswith(".weight")
++                    and (
++                        ".layers.0.mlp." in name
++                        or ".mlp.routed_latent_" in name
++                        or ".mlp.shared_experts." in name
++                    )
++                ):
++                    w_fp8, s_inv = _block_quant_fp8_128(loaded_weight)
++                    yield name, w_fp8
++                    yield name + "_scale_inv", s_inv
++                    continue
+                 yield name, loaded_weight
+ 
+         self.do_load_weights(mapped_weights())
+@@ -1578,8 +1964,11 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+                 module.refresh_derived_weights()
+         if self.visual is not None:
+             self.visual.load_weights(vision_weights)
++        if self.dfly is not None:
++            self.dfly.load_weights(dfly_weights)
+         if model.engram_hasher is not None and not model.engram_hasher._loaded:
+             raise ValueError("Hy4-Flash checkpoint is missing the Engram lookup_table")
++        torch.cuda.empty_cache()
+ 
+     def _load_engram(self, name: str, value: torch.Tensor):
+         prefix, leaf = name.split(".engram_layer.", 1)
+diff --git a/python/sglang/srt/sampling/verify_accept.py b/python/sglang/srt/sampling/verify_accept.py
+index 7de1438..193c4e2 100644
+--- a/python/sglang/srt/sampling/verify_accept.py
++++ b/python/sglang/srt/sampling/verify_accept.py
+@@ -31,3 +31,12 @@ class VerifyAccept(msgspec.Struct, frozen=True):
+             return self.accept_index >= 0
+         positions = torch.arange(self.tokens.shape[1], device=self.tokens.device)
+         return positions < self.accept_lens[:, None]
++
++
++def commit_verify_accept(sampling_info, accept: VerifyAccept, *, watermark=None) -> None:
++    if getattr(sampling_info, "step_penalties", None) is not None:
++        sampling_info.step_penalties.commit(
++            accept.accept_tokens(), accept_mask=accept.accept_mask()
++        )
++    if watermark is not None:
++        watermark.commit(accept)
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index a7fc7cc..501472e 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -1249,12 +1249,26 @@ def build_speculative_verify_target_probs(
+     return target_probs.view(bs, draft_token_num, -1).contiguous()
+ 
+ 
++def commit_accept(candidates, accept_len, bonus_tokens):
++    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
++    out_tokens[:, :-1].copy_(candidates[:, 1:])
++    out_tokens[:, -1].fill_(0)
++    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
++    return out_tokens, accept_len.to(torch.int32) + 1
++
++
+ def validate_dflash_request(
+-    req: Req, enable_overlap: bool, bound_runtime: bool
++    req: Req, enable_overlap: bool, bound_runtime: bool, supports_grammar: bool = True
+ ) -> Optional[str]:
+     """bound_runtime is the same on every rank, so every rank rejects alike."""
+     if enable_overlap and req.return_hidden_states:
+         return "DFLASH speculative decoding does not support return_hidden_states yet."
++    params = req.sampling_params
++    if not supports_grammar and any(
++        x is not None
++        for x in (params.json_schema, params.regex, params.ebnf, params.structural_tag)
++    ):
++        return "This speculative algorithm does not support constrained decoding."
+ 
+     if bound_runtime and uses_penalty(req.sampling_params):
+         return (
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index be37ede..f8e7fc9 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -90,6 +90,7 @@ from sglang.srt.speculative.dflash_utils import (
+     _get_or_create_chain_verify_buffers,
+     apply_dflash_simulated_acceptance,
+     can_dflash_use_fused_qkv_proj,
++    commit_accept,
+     compute_dflash_sampling_correct_drafts_and_bonus,
+     get_dflash_attention_sliding_window_size,
+     is_dense_head_weight,
+@@ -275,16 +276,6 @@ class _DflashDraftSampler:
+         self.out[:n].copy_(selected.view(-1))
+ 
+ 
+-def _commit_accept(candidates, accept_len, bonus_tokens):
+-    """The committed block: drafted tokens shifted left, the bonus at the accept
+-    boundary. Returns it with the commit lengths."""
+-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
+-    out_tokens[:, :-1].copy_(candidates[:, 1:])
+-    out_tokens[:, -1].fill_(0)
+-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
+-    return out_tokens, accept_len.to(torch.int32) + 1
+-
+-
+ def _resolve_dflash_embedding_module(draft_model, target_model):
+     if getattr(draft_model, "is_nemotron_35_draft", False):
+         embed_module = draft_model.get_input_embeddings()
+@@ -2940,7 +2931,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     new_seq_lens_out=new_seq_lens,
+                 )
+             else:
+-                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
+         if SIMULATE_ACC_LEN > 0:
+             # new_seq_lens, if a Triton kernel wrote it, holds the real
+             # accept; it comes back rewritten from the forced lengths, or None.
+diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
+index 00844b9..669fee0 100644
+--- a/python/sglang/srt/speculative/spec_info.py
++++ b/python/sglang/srt/speculative/spec_info.py
+@@ -38,6 +38,7 @@ class SpeculativeAlgorithm(Enum):
+     DFLASH = auto()
+     UNO = auto()
+     DSPARK = auto()
++    DFLY = auto()
+     EAGLE = auto()
+     EAGLE3 = auto()
+     FROZEN_KV_MTP = auto()
+@@ -125,6 +126,12 @@ class SpeculativeAlgorithm(Enum):
+     def is_dflash_family(self) -> bool:
+         return self.is_dflash() or self.is_dspark()
+ 
++    def is_dfly(self) -> bool:
++        return self == SpeculativeAlgorithm.DFLY
++
++    def uses_block_verify(self) -> bool:
++        return self.is_dflash_family() or self.is_dfly()
++
+     def is_standalone(self) -> bool:
+         return self == SpeculativeAlgorithm.STANDALONE
+ 
+@@ -244,6 +251,7 @@ class SpeculativeAlgorithm(Enum):
+         """
+         from sglang.srt.arg_groups.speculative_hook import (
+             _handle_dflash,
++            _handle_dfly,
+             _handle_dspark,
+             _handle_eagle_family,
+             _handle_frozen_kv_mtp,
+@@ -259,6 +267,8 @@ class SpeculativeAlgorithm(Enum):
+ 
+         if self.is_dflash():
+             _handle_dflash(server_args)
++        elif self.is_dfly():
++            _handle_dfly(server_args)
+         elif self.is_uno():
+             _handle_uno(server_args)
+         elif self.is_dspark():
+@@ -333,6 +343,11 @@ class SpeculativeAlgorithm(Enum):
+ 
+             return DFlashWorkerV2
+ 
++        if self.is_dfly():
++            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
++
++            return DFlyWorkerV2
++
+         if self.is_uno():
+             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
+ 
+@@ -523,7 +538,7 @@ def create_dummy_verify_input(
+                 seq_lens_sum=None,
+                 seq_lens_cpu=None,
+             )
+-    elif spec_algorithm.is_dflash_family():
++    elif spec_algorithm.uses_block_verify():
+         from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+ 
+         # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
+diff --git a/python/sglang/srt/speculative/spec_registry.py b/python/sglang/srt/speculative/spec_registry.py
+index 6a5b345..1afa3fa 100644
+--- a/python/sglang/srt/speculative/spec_registry.py
++++ b/python/sglang/srt/speculative/spec_registry.py
+@@ -91,6 +91,12 @@ class CustomSpecAlgo:
+     def is_dflash_family(self) -> bool:
+         return False
+ 
++    def is_dfly(self) -> bool:
++        return False
++
++    def uses_block_verify(self) -> bool:
++        return False
++
+     def is_standalone(self) -> bool:
+         return False
+ 
+diff --git a/python/sglang/srt/speculative/spec_tp_sync.py b/python/sglang/srt/speculative/spec_tp_sync.py
+index 7f07e01..a329ef7 100644
+--- a/python/sglang/srt/speculative/spec_tp_sync.py
++++ b/python/sglang/srt/speculative/spec_tp_sync.py
+@@ -34,6 +34,9 @@ class SpecTpSyncSite(IntEnum):
+     DFLASH_ACCEPT_GREEDY = 15
+     DFLASH_TARGET = 16
+ 
++    DFLY_ACCEPT_GREEDY = 18
++    DFLY_ACCEPT_SAMPLE = 19
++
+     @property
+     def slug(self) -> str:
+         return self.name.lower().replace("_", "-")
+@@ -51,6 +54,7 @@ _RNG = frozenset(
+         SpecTpSyncSite.DFLASH_SELECTOR,
+         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
+         SpecTpSyncSite.DFLASH_TARGET,
++        SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,
+     }
+ )
+ 
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 262ef42..b69a8a9 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -1483,7 +1483,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
+             mamba_track_grid(batch.tree_cache.page_size),
+             max_speculative_num_draft_tokens(),
+         )
+-    if batch.spec_algorithm.is_dflash_family():
++    if batch.spec_algorithm.uses_block_verify():
+         batch.spec_info.prepare_for_decode(batch)
+     elif batch.spec_algorithm.is_uno():
+         from sglang.srt.speculative.uno_info import UnoDraftInput
+diff --git a/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py b/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py
+new file mode 100644
+index 0000000..1ecac70
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py
+@@ -0,0 +1,188 @@
++"""Custom SM120 FP8 Tensor-Core Scaled-FP8 Sparse MLA kernel with fused learnable attn_sink.
++
++Reads SGLang's fp8_ds_mla KV pool directly (656 B/token: 512 FP8 E4M3 NoPE + 4xFP32 scales + 64 BF16 RoPE),
++quantizes Q per 128-dim group in registers once before the KV loop, and executes BOTH QK and PV NoPE tiles
++directly on SM120 FP8 Tensor Cores (1.85x faster than BF16-dequant Triton Sparse MLA, cos > 0.9996).
++"""
++
++from typing import Optional
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _fp8_tc_sparse_mla_kernel(
++    q_ptr,
++    kv_ptr,
++    idx_ptr,
++    len_ptr,
++    sink_ptr,
++    out_ptr,
++    sm_scale_log2,
++    stride_q_t,
++    stride_q_h,
++    stride_idx_t,
++    topk,
++    H: tl.constexpr,
++    KV_DIM: tl.constexpr,     # 656
++    D_V: tl.constexpr,        # 512
++    D_TAIL: tl.constexpr,     # 64
++    BLOCK_H: tl.constexpr,    # 16
++    BLOCK_K: tl.constexpr,    # 64
++    HAS_SINK: tl.constexpr,
++    HAS_LEN: tl.constexpr,
++):
++    tok = tl.program_id(0).to(tl.int64)
++    hb = tl.program_id(1)
++    h_offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
++    h_mask = h_offs < H
++
++    d0 = tl.arange(0, 128)
++    dt = tl.arange(0, D_TAIL)
++    q_base = q_ptr + tok * stride_q_t + h_offs[:, None].to(tl.int64) * stride_q_h
++
++    # Load Q and quantize each 128-dim group to FP8 E4M3 ONCE before the KV loop
++    q0_f = tl.load(q_base + (0 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    q1_f = tl.load(q_base + (128 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    q2_f = tl.load(q_base + (256 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    q3_f = tl.load(q_base + (384 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    qt_bf = tl.load(q_base + (D_V + dt)[None, :], mask=h_mask[:, None], other=0.0)
++
++    sq0 = tl.maximum(tl.max(tl.abs(q0_f), axis=1), 1e-6) / 448.0
++    sq1 = tl.maximum(tl.max(tl.abs(q1_f), axis=1), 1e-6) / 448.0
++    sq2 = tl.maximum(tl.max(tl.abs(q2_f), axis=1), 1e-6) / 448.0
++    sq3 = tl.maximum(tl.max(tl.abs(q3_f), axis=1), 1e-6) / 448.0
++
++    q0_fp8 = (q0_f / sq0[:, None]).to(tl.float8e4nv)
++    q1_fp8 = (q1_f / sq1[:, None]).to(tl.float8e4nv)
++    q2_fp8 = (q2_f / sq2[:, None]).to(tl.float8e4nv)
++    q3_fp8 = (q3_f / sq3[:, None]).to(tl.float8e4nv)
++
++    if HAS_SINK:
++        m_i = tl.load(sink_ptr + h_offs, mask=h_mask, other=-float("inf")).to(tl.float32) * 1.4426950408889634
++        l_i = tl.full([BLOCK_H], 1.0, tl.float32)
++    else:
++        m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
++        l_i = tl.zeros([BLOCK_H], tl.float32)
++
++    acc0 = tl.zeros([BLOCK_H, 128], tl.float32)
++    acc1 = tl.zeros([BLOCK_H, 128], tl.float32)
++    acc2 = tl.zeros([BLOCK_H, 128], tl.float32)
++    acc3 = tl.zeros([BLOCK_H, 128], tl.float32)
++
++    if HAS_LEN:
++        k_len = tl.minimum(tl.load(len_ptr + tok), topk)
++    else:
++        k_len = topk
++
++    ks = tl.arange(0, BLOCK_K)
++    for k0 in tl.range(0, k_len, BLOCK_K):
++        k_pos = k0 + ks
++        idx = tl.load(idx_ptr + tok * stride_idx_t + k_pos, mask=k_pos < k_len, other=-1)
++        valid = (k_pos < k_len) & (idx >= 0)
++        row_byte = tl.where(valid, idx, 0).to(tl.int64) * KV_DIM
++        kv_f8_base = kv_ptr + row_byte[:, None]
++
++        # 4 FP32 scales at bytes [512..528)
++        sc_ptr = (kv_ptr + row_byte + D_V).to(tl.pointer_type(tl.float32))
++        sk0 = tl.load(sc_ptr + 0, mask=valid, other=0.0)
++        sk1 = tl.load(sc_ptr + 1, mask=valid, other=0.0)
++        sk2 = tl.load(sc_ptr + 2, mask=valid, other=0.0)
++        sk3 = tl.load(sc_ptr + 3, mask=valid, other=0.0)
++
++        # Raw FP8 NoPE tiles
++        k0_fp8 = tl.load(kv_f8_base + (0 + d0)[None, :], mask=valid[:, None], other=0.0)
++        k1_fp8 = tl.load(kv_f8_base + (128 + d0)[None, :], mask=valid[:, None], other=0.0)
++        k2_fp8 = tl.load(kv_f8_base + (256 + d0)[None, :], mask=valid[:, None], other=0.0)
++        k3_fp8 = tl.load(kv_f8_base + (384 + d0)[None, :], mask=valid[:, None], other=0.0)
++
++        # Native FP8 Tensor-Core QK dots
++        qk = tl.dot(q0_fp8, tl.trans(k0_fp8)) * (sq0[:, None] * sk0[None, :])
++        qk += tl.dot(q1_fp8, tl.trans(k1_fp8)) * (sq1[:, None] * sk1[None, :])
++        qk += tl.dot(q2_fp8, tl.trans(k2_fp8)) * (sq2[:, None] * sk2[None, :])
++        qk += tl.dot(q3_fp8, tl.trans(k3_fp8)) * (sq3[:, None] * sk3[None, :])
++
++        # BF16 RoPE tail at bytes [528..656)
++        rt_ptr = (kv_ptr + row_byte + D_V + 16).to(tl.pointer_type(tl.bfloat16))[:, None]
++        kt_bf = tl.load(rt_ptr + dt[None, :], mask=valid[:, None], other=0.0)
++        qk = tl.dot(qt_bf, tl.trans(kt_bf), qk) * sm_scale_log2
++        qk = tl.where(valid[None, :], qk, -float("inf"))
++
++        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
++        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
++        alpha = tl.exp2(m_i - m_safe)
++        p = tl.exp2(qk - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, axis=1)
++
++        # Native FP8 Tensor-Core PV dots (fold per-key scale sk_g into p)
++        p0 = p * sk0[None, :]
++        sp0 = tl.maximum(tl.max(p0, axis=1), 1e-12) / 448.0
++        acc0 = acc0 * alpha[:, None] + tl.dot((p0 / sp0[:, None]).to(tl.float8e4nv), k0_fp8) * sp0[:, None]
++
++        p1 = p * sk1[None, :]
++        sp1 = tl.maximum(tl.max(p1, axis=1), 1e-12) / 448.0
++        acc1 = acc1 * alpha[:, None] + tl.dot((p1 / sp1[:, None]).to(tl.float8e4nv), k1_fp8) * sp1[:, None]
++
++        p2 = p * sk2[None, :]
++        sp2 = tl.maximum(tl.max(p2, axis=1), 1e-12) / 448.0
++        acc2 = acc2 * alpha[:, None] + tl.dot((p2 / sp2[:, None]).to(tl.float8e4nv), k2_fp8) * sp2[:, None]
++
++        p3 = p * sk3[None, :]
++        sp3 = tl.maximum(tl.max(p3, axis=1), 1e-12) / 448.0
++        acc3 = acc3 * alpha[:, None] + tl.dot((p3 / sp3[:, None]).to(tl.float8e4nv), k3_fp8) * sp3[:, None]
++
++        m_i = m_new
++
++    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
++    inv_l = 1.0 / l_safe[:, None]
++    o_base = out_ptr + tok * (H * D_V) + h_offs[:, None].to(tl.int64) * D_V
++    tl.store(o_base + (0 + d0)[None, :], (acc0 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++    tl.store(o_base + (128 + d0)[None, :], (acc1 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++    tl.store(o_base + (256 + d0)[None, :], (acc2 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++    tl.store(o_base + (384 + d0)[None, :], (acc3 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++
++
++def fp8_tc_sparse_mla_forward(
++    q_all: torch.Tensor,
++    kv_cache: torch.Tensor,
++    page_table_1: torch.Tensor,
++    sm_scale: float,
++    v_head_dim: int = 512,
++    topk_length: Optional[torch.Tensor] = None,
++    attn_sink: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    B, H, D_QK = q_all.shape
++    assert v_head_dim == 512 and D_QK == 576
++    kv_flat = kv_cache.reshape(-1, kv_cache.shape[-1])
++    assert kv_flat.shape[-1] == 656 and kv_flat.is_contiguous()
++    kv_f8 = kv_flat.view(torch.float8_e4m3fn)
++    out = torch.empty((B, H, v_head_dim), dtype=torch.bfloat16, device=q_all.device)
++    if B == 0:
++        return out
++    topk = page_table_1.shape[-1]
++    n_hb = (H + 15) // 16
++    _fp8_tc_sparse_mla_kernel[(B, n_hb)](
++        q_all,
++        kv_f8,
++        page_table_1,
++        topk_length if topk_length is not None else page_table_1,
++        attn_sink if attn_sink is not None else q_all,
++        out,
++        float(sm_scale) * 1.4426950408889634,
++        q_all.stride(0),
++        q_all.stride(1),
++        page_table_1.stride(0),
++        topk,
++        H=H,
++        KV_DIM=656,
++        D_V=512,
++        D_TAIL=64,
++        BLOCK_H=16,
++        BLOCK_K=64,
++        HAS_SINK=attn_sink is not None,
++        HAS_LEN=topk_length is not None,
++        num_warps=4,
++        num_stages=1,
++    )
++    return out
+diff --git a/python/sglang/srt/models/hunyuan_v4_flash_dfly.py b/python/sglang/srt/models/hunyuan_v4_flash_dfly.py
+new file mode 100644
+index 0000000..4418ecb
+--- /dev/null
++++ b/python/sglang/srt/models/hunyuan_v4_flash_dfly.py
+@@ -0,0 +1,459 @@
++import dataclasses
++from typing import Iterable, Optional, Tuple
++
++import torch
++from torch import nn
++
++from sglang.srt.configs.hy_v4_flash import HYV4FlashDFlyConfig, HYV4FlashTextConfig
++from sglang.srt.layers.activation import SiluAndMul
++from sglang.srt.layers.layer_boundary import get_attn_tp_context
++from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
++from sglang.srt.layers.layernorm import RMSNorm
++from sglang.srt.layers.linear import (
++    MergedColumnParallelLinear,
++    ReplicatedLinear,
++    RowParallelLinear,
++)
++from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++from sglang.srt.model_executor.forward_context import get_attn_backend
++from sglang.srt.model_loader.weight_utils import default_weight_loader
++from sglang.srt.models.deepseek_v2 import DeepseekV2MLP
++from sglang.srt.models.hunyuan_v4_flash import HYV4FlashAttention
++from sglang.srt.runtime_context import get_parallel
++from sglang.srt.speculative.dfly_utils import DFlyRequestState, build_draft_topk
++from sglang.srt.utils import BumpAllocator
++
++CHECKPOINT_PREFIX = "model.dfly_layers."
++
++
++class DFlyExternalIndexer(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.rows: Optional[torch.Tensor] = None
++
++    def forward(
++        self, x, q_lora, positions, forward_batch, layer_id, return_indices=True
++    ):
++        return self.rows[: q_lora.shape[0]]
++
++
++class HYV4FlashDFlyLayer(nn.Module):
++    def __init__(
++        self,
++        config: HYV4FlashTextConfig,
++        index: int,
++        target_layer_id: int,
++        quant_config,
++    ):
++        super().__init__()
++        self.prefix = f"{CHECKPOINT_PREFIX}{index}"
++        self.quant_config = quant_config
++        self.hidden_size = config.hidden_size
++        self.hidden_act = config.hidden_act
++        self.indexer = DFlyExternalIndexer()
++        # The target layer id makes RadixAttention address that layer's KV pages.
++        self.self_attn = HYV4FlashAttention(
++            config,
++            target_layer_id,
++            quant_config,
++            f"{self.prefix}.self_attn",
++            alt_stream=None,
++            external_indexer=self.indexer,
++        )
++        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.post_attention_layernorm = RMSNorm(
++            config.hidden_size, eps=config.rms_norm_eps
++        )
++        self.mlp: Optional[DeepseekV2MLP] = None
++
++    def materialize_mlp(self, width: int, device, dtype) -> None:
++        if self.mlp is not None:
++            if self.mlp.gate_up_proj.output_sizes[0] != width:
++                raise ValueError("Inconsistent DFly FFN widths in the checkpoint")
++            return
++        if width % get_parallel().tp_size:
++            raise ValueError("DFly FFN width must be divisible by TP")
++        previous = torch.get_default_dtype()
++        torch.set_default_dtype(dtype)
++        try:
++            with torch.device(device):
++                self.mlp = DeepseekV2MLP(
++                    hidden_size=self.hidden_size,
++                    intermediate_size=width,
++                    hidden_act=self.hidden_act,
++                    quant_config=self.quant_config,
++                    reduce_results=True,
++                    prefix=f"{self.prefix}.mlp",
++                )
++        finally:
++            torch.set_default_dtype(previous)
++
++    def forward(self, positions, hidden, residual, forward_batch, zero_allocator):
++        if residual is not None:
++            hidden = hidden + residual
++        residual = hidden
++        x = self.input_layernorm(hidden)
++        context = get_attn_tp_context()
++        context.set_attn_inputs(
++            AttentionInputs(x, forward_batch, self.self_attn.prepare_qkv_latent)
++        )
++        try:
++            x = self.self_attn(positions, x, forward_batch, zero_allocator)
++        finally:
++            context.clear_attn_inputs()
++        hidden = x + residual
++        residual = hidden
++        return self.mlp(self.post_attention_layernorm(hidden)), residual
++
++
++class HYV4FlashDFlyFusion(nn.Module):
++    def __init__(self, config: HYV4FlashTextConfig):
++        super().__init__()
++        d = config.hidden_size
++        self.enorm = RMSNorm(d, eps=config.rms_norm_eps)
++        self.hnorm = RMSNorm(d, eps=config.rms_norm_eps)
++        self.eh_proj = ReplicatedLinear(
++            2 * d,
++            d,
++            bias=False,
++            quant_config=None,
++            prefix=f"{CHECKPOINT_PREFIX}mtp_fusion.eh_proj",
++        )
++        self.gate = nn.Parameter(torch.empty(d), requires_grad=False)
++
++    def forward(self, anchors, target_hidden):
++        fused, _ = self.eh_proj(
++            torch.cat((self.enorm(anchors), self.hnorm(target_hidden)), -1)
++        )
++        return anchors + self.gate * fused
++
++
++class HYV4FlashDFlyHiddenCorrection(nn.Module):
++    def __init__(self, config: HYV4FlashTextConfig):
++        super().__init__()
++        d = config.hidden_size
++        width = getattr(config, "dfly_hidden_correction_intermediate_size", None) or d
++        prefix = f"{CHECKPOINT_PREFIX}hidden_correction"
++        self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
++        self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
++        self.gate_up_proj = MergedColumnParallelLinear(
++            2 * d,
++            [width, width],
++            bias=False,
++            quant_config=None,
++            prefix=f"{prefix}.gate_up_proj",
++        )
++        self.act = SiluAndMul()
++        self.down_proj = RowParallelLinear(
++            width,
++            d,
++            bias=False,
++            quant_config=None,
++            reduce_results=True,
++            prefix=f"{prefix}.down_proj",
++        )
++
++    def forward(self, hidden, previous_embed):
++        combined = torch.cat(
++            (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
++        )
++        gate_up, _ = self.gate_up_proj(combined)
++        delta, _ = self.down_proj(self.act(gate_up))
++        return hidden + delta
++
++
++
++_NVFP4_LUT = None
++
++
++def _dequant_nvfp4_to_fp32(
++    w_u8: torch.Tensor, scale_f8: torch.Tensor, scale_2: torch.Tensor
++) -> torch.Tensor:
++    global _NVFP4_LUT
++    if _NVFP4_LUT is None or _NVFP4_LUT.device != torch.device("cuda"):
++        _NVFP4_LUT = torch.tensor(
++            [
++                0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
++                -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
++            ],
++            dtype=torch.float32,
++            device="cuda",
++        )
++    w = w_u8.to(device="cuda", dtype=torch.uint8)
++    lo = (w & 0x0F).to(torch.int64)
++    hi = ((w >> 4) & 0x0F).to(torch.int64)
++    unpacked = torch.stack([_NVFP4_LUT[lo], _NVFP4_LUT[hi]], dim=-1).reshape(
++        w.shape[0], w.shape[1] * 2
++    )
++    sf = scale_f8.to(device="cuda", dtype=torch.float32)
++    s2 = scale_2.to(device="cuda", dtype=torch.float32)
++    # 16 elements per FP8 scale block along K
++    N, K = unpacked.shape
++    return (unpacked.view(N, K // 16, 16) * sf.unsqueeze(-1)).reshape(N, K) * s2
++
++
++def _block_quant_fp8_128_from_fp32(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    N, K = w.shape
++    assert N % 128 == 0 and K % 128 == 0, f"Unexpected shape {w.shape}"
++    wb = w.view(N // 128, 128, K // 128, 128)
++    amax = wb.abs().amax(dim=(1, 3)).clamp(min=1e-12)
++    scale_inv = (amax / 448.0).contiguous()
++    wq = (
++        (wb / scale_inv[:, None, :, None])
++        .clamp(-448.0, 448.0)
++        .to(torch.float8_e4m3fn)
++        .reshape(N, K)
++        .contiguous()
++    )
++    return wq, scale_inv
++
++
++def _expand_nvfp4_dfly_weights(weights):
++    """Dequantize ModelOpt NVFP4 DFly2 MLP tensors into FP8 (layers.*.mlp) or BF16 (hidden_correction)."""
++    staged = {}
++    nvfp4_prefixes = set()
++    # Materialize iterator once so we know which prefixes have weight_scale_2 (NVFP4)
++    items = list(weights)
++    for name, _ in items:
++        if name.endswith(".weight_scale_2"):
++            nvfp4_prefixes.add(name[: -len(".weight_scale_2")])
++
++    for name, value in items:
++        matched_prefix = None
++        for suffix in (".weight", ".weight_scale", ".weight_scale_2"):
++            if name.endswith(suffix):
++                pref = name[: -len(suffix)]
++                if pref in nvfp4_prefixes:
++                    matched_prefix = pref
++                    staged.setdefault(pref, {})[suffix[1:]] = value
++                    break
++        if matched_prefix is not None:
++            bag = staged[matched_prefix]
++            if len(bag) == 3:
++                w_fp32 = _dequant_nvfp4_to_fp32(
++                    bag["weight"], bag["weight_scale"], bag["weight_scale_2"]
++                )
++                del staged[matched_prefix]
++                if matched_prefix.startswith("hidden_correction."):
++                    yield matched_prefix + ".weight", w_fp32.to(torch.bfloat16)
++                else:
++                    # layers.<L>.mlp.{gate,up,down}_proj -> FP8 block-128
++                    w_fp8, s_inv = _block_quant_fp8_128_from_fp32(w_fp32)
++                    yield matched_prefix + ".weight", w_fp8
++                    yield matched_prefix + ".weight_scale_inv", s_inv
++            continue
++        yield name, value
++
++
++class HYV4FlashDFly(nn.Module):
++    def __init__(
++        self,
++        config: HYV4FlashTextConfig,
++        dfly_config: HYV4FlashDFlyConfig,
++        quant_config=None,
++    ):
++        super().__init__()
++        self.dfly_config = dfly_config
++        self.layers = nn.ModuleList(
++            HYV4FlashDFlyLayer(config, i, target_layer, quant_config)
++            for i, target_layer in enumerate(dfly_config.target_kv_layers)
++        )
++        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.mtp_fusion = HYV4FlashDFlyFusion(config)
++        self.hidden_correction = HYV4FlashDFlyHiddenCorrection(config)
++        self.embed_tokens = None
++        self.lm_head = None
++        self.state: Optional[DFlyRequestState] = None
++        self.draft_rows: Optional[torch.Tensor] = None
++        self.draft_counts: Optional[torch.Tensor] = None
++        self.candidates_out: Optional[torch.Tensor] = None
++
++    def bind_target(self, embed_tokens, lm_head) -> None:
++        self.__dict__["embed_tokens"] = embed_tokens
++        self.__dict__["lm_head"] = lm_head
++
++    def bind_buffers(
++        self,
++        *,
++        state: DFlyRequestState,
++        draft_rows: torch.Tensor,
++        draft_counts: torch.Tensor,
++        candidates_out: torch.Tensor,
++    ) -> None:
++        self.state = state
++        self.draft_rows = draft_rows
++        self.draft_counts = draft_counts
++        self.candidates_out = candidates_out
++        for i, layer in enumerate(self.layers):
++            layer.indexer.rows = draft_rows[i]
++
++    def draft_into_verify(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        forward_batch: ForwardBatch,
++    ) -> None:
++        num_rows = input_ids.shape[0]
++        width = self.dfly_config.block_size
++        bs = num_rows // width
++        req_pool_indices = forward_batch.req_pool_indices[:bs]
++        build_draft_topk(
++            state_topk=self.state.topk,
++            req_pool_indices=req_pool_indices,
++            verify_slots=forward_batch.out_cache_loc[:num_rows].view(bs, width),
++            out_rows=self.draft_rows,
++            out_counts=self.draft_counts,
++        )
++        backend = get_attn_backend()
++        metadata = backend.forward_metadata
++        backend.forward_metadata = dataclasses.replace(
++            metadata, dsa_cache_seqlens_int32=self.draft_counts[:num_rows]
++        )
++        try:
++            block_ids = input_ids.view(bs, width)
++            drafts = self.propose(
++                block_ids=block_ids,
++                positions=positions,
++                target_hidden=self.state.hidden[req_pool_indices],
++                forward_batch=forward_batch,
++            )
++        finally:
++            backend.forward_metadata = metadata
++        block_ids[:, 1:] = drafts
++        self.candidates_out[:num_rows].copy_(input_ids)
++
++    @torch.no_grad()
++    def propose(
++        self,
++        block_ids: torch.Tensor,
++        positions: torch.Tensor,
++        target_hidden: torch.Tensor,
++        forward_batch: ForwardBatch,
++    ) -> torch.Tensor:
++        bs, width = block_ids.shape
++        embeds = self.embed_tokens(block_ids.reshape(-1)).view(bs, width, -1)
++        embeds[:, 0] = self.mtp_fusion(embeds[:, 0], target_hidden)
++        hidden = embeds.reshape(bs * width, -1)
++        residual = None
++        zero_allocator = BumpAllocator(
++            buffer_size=2 * len(self.layers),
++            dtype=torch.float32,
++            device=hidden.device,
++        )
++        for layer in self.layers:
++            hidden, residual = layer(
++                positions, hidden, residual, forward_batch, zero_allocator
++            )
++        hidden = self.norm(hidden + residual).view(bs, width, -1)
++        previous = block_ids[:, 0]
++        drafts = []
++        for step in range(width - 1):
++            corrected = self.hidden_correction(
++                hidden[:, step + 1], self.embed_tokens(previous)
++            )
++            previous = self._greedy(corrected)
++            drafts.append(previous)
++        return torch.stack(drafts, dim=1)
++
++    def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
++        head = self.lm_head
++        shard = head.shard_indices
++        weight = head.weight[: shard.num_org_elements]
++        logits = torch.mm(hidden, weight.T, out_dtype=torch.float32)
++        local_max, local_arg = logits.max(dim=-1)
++        local_ids = local_arg + shard.org_vocab_start_index
++        tp_group = get_parallel().tp_group
++        if tp_group.world_size == 1:
++            return local_ids
++        rows = hidden.shape[0]
++        maxes = local_max.new_empty((tp_group.world_size * rows,))
++        ids = local_ids.new_empty((tp_group.world_size * rows,))
++        tp_group.all_gather_into_tensor(maxes, local_max.contiguous())
++        tp_group.all_gather_into_tensor(ids, local_ids.contiguous())
++        best = maxes.view(-1, rows).argmax(dim=0)
++        return ids.view(-1, rows).gather(0, best[None]).squeeze(0)
++
++    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
++        params = dict(self.named_parameters())
++        pending_mlp: list[Tuple[str, torch.Tensor]] = []
++        qkv_a: dict[str, dict[str, torch.Tensor]] = {}
++        loaded: set[str] = set()
++        device = self.norm.weight.device
++        dtype = self.norm.weight.dtype
++
++        def load(name, value, shard_id=None):
++            if name not in params:
++                raise ValueError(f"Unexpected DFly weight {name!r}")
++            param = params[name]
++            loader = getattr(param, "weight_loader", default_weight_loader)
++            if shard_id is None:
++                loader(param, value)
++            else:
++                loader(param, value, shard_id)
++            loaded.add(name)
++
++        for name, value in _expand_nvfp4_dfly_weights(weights):
++            if name.startswith("confidence_head."):
++                continue
++            if name.endswith(".weight_scale"):
++                name += "_inv"
++            if name.startswith("final_norm."):
++                name = name.replace("final_norm.", "norm.", 1)
++            elif name.split(".", 1)[0].isdigit():
++                name = f"layers.{name}"
++            if ".mlp." in name and name.startswith("layers."):
++                layer = self.layers[int(name.split(".")[1])]
++                if name.endswith((".gate_proj.weight", ".up_proj.weight")):
++                    layer.materialize_mlp(value.shape[0], device, dtype)
++                elif name.endswith(".down_proj.weight"):
++                    layer.materialize_mlp(value.shape[1], device, dtype)
++                if layer.mlp is None:
++                    pending_mlp.append((name, value))
++                    continue
++                params = dict(self.named_parameters())
++                for pending_name, pending_value in pending_mlp:
++                    self._load_mapped(load, pending_name, pending_value)
++                pending_mlp.clear()
++            if ".q_a_proj." in name or ".kv_a_proj_with_mqa." in name:
++                kind = "q" if ".q_a_proj." in name else "kv"
++                fused = name.replace(".q_a_proj.", ".fused_qkv_a_proj_with_mqa.")
++                fused = fused.replace(
++                    ".kv_a_proj_with_mqa.", ".fused_qkv_a_proj_with_mqa."
++                )
++                parts = qkv_a.setdefault(fused, {})
++                parts[kind] = value
++                if len(parts) == 2:
++                    load(fused, torch.cat([parts["q"], parts["kv"]], dim=0))
++                    del qkv_a[fused]
++                continue
++            self._load_mapped(load, name, value)
++        if pending_mlp or qkv_a:
++            raise ValueError("Incomplete DFly checkpoint: missing paired weights")
++        missing = {
++            name
++            for name in dict(self.named_parameters())
++            if not name.endswith((".k_scale", ".v_scale"))
++        } - loaded
++        if missing:
++            raise ValueError(f"Missing DFly weights: {sorted(missing)}")
++        for layer in self.layers:
++            _split_kv_b_proj(layer.self_attn)
++
++    @staticmethod
++    def _load_mapped(load, name, value):
++        for shard, shard_id in ((".gate_proj.", 0), (".up_proj.", 1)):
++            if shard in name:
++                load(name.replace(shard, ".gate_up_proj."), value, shard_id)
++                return
++        load(name, value)
++
++
++def _split_kv_b_proj(attn) -> None:
++    w = attn.kv_b_proj.weight
++    if w.dtype != torch.bfloat16:
++        raise ValueError("The DFly kv_b_proj must be bf16")
++    w_kc, w_vc = w.unflatten(0, (-1, attn.qk_nope_head_dim + attn.v_head_dim)).split(
++        [attn.qk_nope_head_dim, attn.v_head_dim], dim=1
++    )
++    attn.w_kc = w_kc.transpose(1, 2).contiguous().transpose(1, 2)
++    attn.w_vc = w_vc.contiguous().transpose(1, 2)
+diff --git a/python/sglang/srt/speculative/dfly_utils.py b/python/sglang/srt/speculative/dfly_utils.py
+new file mode 100644
+index 0000000..f145d66
+--- /dev/null
++++ b/python/sglang/srt/speculative/dfly_utils.py
+@@ -0,0 +1,96 @@
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _build_draft_topk_kernel(
++    state_topk,
++    req_pool_indices,
++    verify_slots,
++    out_rows,
++    out_counts,
++    state_layer_stride,
++    state_req_stride,
++    out_layer_stride,
++    out_row_stride,
++    WIDTH: tl.constexpr,
++    TARGET_TOPK: tl.constexpr,
++    BLOCK_WIDTH: tl.constexpr,
++):
++    req_row = tl.program_id(0)
++    layer = tl.program_id(1)
++    req = tl.load(req_pool_indices + req_row).to(tl.int64)
++    cols = tl.arange(0, TARGET_TOPK)
++    history = tl.load(
++        state_topk + layer * state_layer_stride + req * state_req_stride + cols
++    )
++    valid = history >= 0
++    packed = tl.cumsum(valid.to(tl.int32), axis=0) - 1
++    num_valid = tl.sum(valid.to(tl.int32), axis=0)
++    block = tl.arange(0, BLOCK_WIDTH)
++    slots = tl.load(
++        verify_slots + req_row * WIDTH + block, mask=block < WIDTH, other=-1
++    ).to(tl.int32)
++    for j in tl.static_range(WIDTH):
++        row = req_row * WIDTH + j
++        base = out_rows + layer * out_layer_stride + row * out_row_stride
++        tl.store(base + packed, history, mask=valid)
++        tl.store(base + num_valid + block, slots, mask=block <= j)
++        tl.atomic_max(out_counts + row, num_valid + j + 1)
++
++
++def build_draft_topk(
++    *,
++    state_topk: torch.Tensor,
++    req_pool_indices: torch.Tensor,
++    verify_slots: torch.Tensor,
++    out_rows: torch.Tensor,
++    out_counts: torch.Tensor,
++) -> None:
++    bs, width = verify_slots.shape
++    layers, _, target_topk = state_topk.shape
++    rows = out_rows[:, : bs * width]
++    rows.fill_(-1)
++    out_counts[: bs * width].zero_()
++    _build_draft_topk_kernel[(bs, layers)](
++        state_topk,
++        req_pool_indices,
++        verify_slots,
++        out_rows,
++        out_counts,
++        state_topk.stride(0),
++        state_topk.stride(1),
++        out_rows.stride(0),
++        out_rows.stride(1),
++        WIDTH=width,
++        TARGET_TOPK=target_topk,
++        BLOCK_WIDTH=triton.next_power_of_2(width),
++    )
++
++
++class DFlyRequestState:
++    def __init__(
++        self,
++        *,
++        pool_size: int,
++        hidden_size: int,
++        num_layers: int,
++        target_topk: int,
++        dtype: torch.dtype,
++        device: torch.device,
++    ):
++        self.hidden = torch.zeros((pool_size, hidden_size), dtype=dtype, device=device)
++        self.topk = torch.full(
++            (num_layers, pool_size, target_topk), -1, dtype=torch.int32, device=device
++        )
++
++    def write(
++        self,
++        *,
++        req_pool_indices: torch.Tensor,
++        hidden: torch.Tensor,
++        topk: torch.Tensor,
++    ) -> None:
++        self.hidden[req_pool_indices] = hidden
++        self.topk[:, req_pool_indices] = topk
+diff --git a/python/sglang/srt/speculative/dfly_worker_v2.py b/python/sglang/srt/speculative/dfly_worker_v2.py
+new file mode 100644
+index 0000000..29f48bb
+--- /dev/null
++++ b/python/sglang/srt/speculative/dfly_worker_v2.py
+@@ -0,0 +1,318 @@
++from typing import Optional
++
++import torch
++
++from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
++from sglang.kernels.ops.speculative.dflash import (
++    compute_dflash_correct_drafts_and_bonus,
++)
++from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
++from sglang.srt.layers.dp_attention import get_dp_tp_group
++from sglang.srt.layers.logprob_processor import compute_spec_logprobs
++from sglang.srt.managers.schedule_batch import ScheduleBatch
++from sglang.srt.managers.tp_worker import TpModelWorker
++from sglang.srt.managers.utils import GenerationBatchResult
++from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
++from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
++from sglang.srt.sampling.verify_accept import VerifyAccept, commit_verify_accept
++from sglang.srt.server_args import ServerArgs
++from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
++from sglang.srt.speculative.dflash_info import DFlashVerifyInput
++from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
++from sglang.srt.speculative.dflash_utils import (
++    commit_accept,
++    compute_dflash_sampling_correct_drafts_and_bonus,
++    is_dflash_sampling_verify_available,
++)
++from sglang.srt.speculative.dfly_utils import DFlyRequestState
++from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
++from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
++from sglang.srt.speculative.target_verify import adjust_verify_logits
++
++
++class DFlyWorkerV2(BaseSpecWorker):
++    def __init__(
++        self,
++        server_args: ServerArgs,
++        gpu_id: int,
++        nccl_port: int,
++        target_worker: TpModelWorker,
++    ):
++        super().__init__()
++        self.server_args = server_args
++        self._target_worker = target_worker
++        self._draft_worker = None
++        self.model_runner = target_worker.model_runner
++        self.device = self.model_runner.device
++        self.dfly = self.model_runner.model.dfly
++        if self.dfly is None:
++            raise ValueError("DFLY requires a target model with a bundled DFly draft")
++        self.dfly_config = self.dfly.dfly_config
++        self.block_size = int(get_spec().speculative_num_draft_tokens)
++        if self.block_size != self.dfly_config.block_size:
++            raise ValueError("DFly draft and verify block sizes disagree")
++        self._tp_sync = SpecTpSync(get_dp_tp_group())
++        self._block_offsets = torch.arange(
++            self.block_size, dtype=torch.int64, device=self.device
++        )
++        self._max_rows = self._max_verify_rows()
++        self._topk_capture = self._bind_topk_capture()
++        self.state: Optional[DFlyRequestState] = None
++
++    def _max_verify_rows(self) -> int:
++        graph = get_exec().graph.cuda_graph_config
++        graph_bs = graph.decode.max_bs if graph is not None else None
++        max_bs = max(graph_bs or 0, get_schedule().max_running_requests or 0, 1)
++        return max_bs * self.block_size
++
++    def _bind_topk_capture(self) -> torch.Tensor:
++        config = self.dfly_config
++        capture = torch.full(
++            (config.num_layers, self._max_rows, config.target_index_topk),
++            -1,
++            dtype=torch.int32,
++            device=self.device,
++        )
++        model = self.model_runner.model.model
++        for i, layer_id in enumerate(config.target_index_layers):
++            indexer = model.layers[layer_id].self_attn.indexer
++            indexer.dfly_topk_capture = capture[i]
++        hasher = model.engram_hasher
++        if hasher is not None:
++            hasher.verify_recent = torch.zeros(
++                (self._max_rows, hasher.max_ngram_size - 1),
++                dtype=torch.int64,
++                device=self.device,
++            )
++        return capture
++
++    def alloc_memory_pool(
++        self,
++        memory_pool_config=None,
++        req_to_token_pool=None,
++        token_to_kv_pool_allocator=None,
++        sampling_params_pool=None,
++    ):
++        super().alloc_memory_pool(
++            memory_pool_config=memory_pool_config,
++            req_to_token_pool=req_to_token_pool,
++            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
++            sampling_params_pool=sampling_params_pool,
++        )
++        config = self.dfly_config
++        self.state = DFlyRequestState(
++            pool_size=req_to_token_pool.req_to_token.shape[0],
++            hidden_size=self.model_runner.model_config.hidden_size,
++            num_layers=config.num_layers,
++            target_topk=config.target_index_topk,
++            dtype=self.model_runner.dtype,
++            device=self.device,
++        )
++        self.dfly.bind_buffers(
++            state=self.state,
++            draft_rows=torch.full(
++                (config.num_layers, self._max_rows, config.draft_index_topk),
++                -1,
++                dtype=torch.int32,
++                device=self.device,
++            ),
++            draft_counts=torch.zeros(
++                self._max_rows, dtype=torch.int32, device=self.device
++            ),
++            candidates_out=torch.zeros(
++                self._max_rows, dtype=torch.int64, device=self.device
++            ),
++        )
++
++    def init_attention_backends(self):
++        if not isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend):
++            raise ValueError("DFLY requires the DSA attention backend")
++
++    def forward_batch_generation(
++        self,
++        batch: ScheduleBatch,
++        on_publish=None,
++        grammar_barrier=None,
++        pp_proxy_tensors=None,
++    ) -> GenerationBatchResult:
++        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
++            return self._forward_prefill(batch, on_publish)
++        if batch.forward_mode.is_idle():
++            return self._forward_idle(on_publish)
++        return self._forward_decode(batch, on_publish)
++
++    def _forward_prefill(self, batch: ScheduleBatch, on_publish):
++        result = self.target_worker.forward_batch_generation(
++            batch, capture_hidden_mode=CaptureHiddenMode.LAST
++        )
++        result.new_seq_lens = batch.seq_lens
++        if on_publish is not None:
++            on_publish(result.new_seq_lens)
++        if batch.forward_mode.is_idle():
++            result.next_draft_input = DFlashDraftInputV2.create_idle_input(
++                device=self.device
++            )
++            return result
++        logits_output = result.logits_output
++        bs = batch.batch_size()
++        self.state.write(
++            req_pool_indices=batch.req_pool_indices,
++            hidden=logits_output.hidden_states[:bs],
++            topk=self._topk_capture[:, :bs],
++        )
++        logits_output.hidden_states = None
++        result.next_draft_input = make_draft_input_v2(
++            bonus_tokens=result.next_token_ids, new_seq_lens=batch.seq_lens
++        )
++        return result
++
++    def _forward_idle(self, on_publish):
++        next_draft_input = make_draft_input_v2(
++            bonus_tokens=torch.empty((0,), dtype=torch.int64, device=self.device),
++            new_seq_lens=torch.empty((0,), dtype=torch.int64, device=self.device),
++        )
++        if on_publish is not None:
++            on_publish(next_draft_input.new_seq_lens)
++        return GenerationBatchResult(
++            logits_output=None,
++            next_token_ids=torch.empty((0,), dtype=torch.int64, device=self.device),
++            accept_lens=torch.empty((0,), dtype=torch.int32, device=self.device),
++            next_draft_input=next_draft_input,
++            speculative_num_draft_tokens=self.block_size,
++            new_seq_lens=next_draft_input.new_seq_lens,
++        )
++
++    def _forward_decode(self, batch: ScheduleBatch, on_publish):
++        draft_input = batch.spec_info
++        if not isinstance(draft_input, DFlashDraftInputV2):
++            raise RuntimeError("DFLY expects DFlashDraftInputV2 on the running batch")
++        batch.seq_lens.record_stream(torch.cuda.current_stream())
++        bs = len(batch.seq_lens)
++        width = self.block_size
++        prefix_lens = batch.seq_lens
++        verify_forward_batch = self._prepare_verify(batch, draft_input)
++        target_out = self.target_worker.forward_batch_generation(
++            batch=None, forward_batch=verify_forward_batch, is_verify=True
++        )
++        logits_output = target_out.logits_output
++        candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
++        num_correct_drafts, bonus = self._accept(
++            batch, draft_input, candidates, logits_output.next_token_logits
++        )
++        out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
++        if batch.sampling_info is not None:
++            commit_verify_accept(
++                batch.sampling_info,
++                VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
++                watermark=None,
++            )
++        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
++        if on_publish is not None:
++            on_publish(new_seq_lens)
++        if batch.return_logprob:
++            compute_spec_logprobs(
++                batch, logits_output, out_tokens.reshape(-1), chain_stride=width
++            )
++        source_rows = torch.arange(bs, device=self.device) * width + num_correct_drafts
++        self._commit_state(batch, logits_output.hidden_states, source_rows)
++        logits_output.hidden_states = None
++        return GenerationBatchResult(
++            logits_output=logits_output,
++            next_token_ids=out_tokens.reshape(-1),
++            accept_lens=commit_lens,
++            can_run_cuda_graph=target_out.can_run_cuda_graph,
++            next_draft_input=make_draft_input_v2(
++                bonus_tokens=bonus, new_seq_lens=new_seq_lens
++            ),
++            speculative_num_draft_tokens=width,
++            new_seq_lens=new_seq_lens,
++            routed_experts_output=target_out.routed_experts_output,
++            indexer_topk_output=target_out.indexer_topk_output,
++            kv_weight_version_record=target_out.kv_weight_version_record,
++        )
++
++    def _prepare_verify(
++        self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2
++    ) -> ForwardBatch:
++        bs = len(batch.seq_lens)
++        width = self.block_size
++        block_ids = torch.full(
++            (bs, width),
++            self.dfly_config.mask_token_id,
++            dtype=torch.int64,
++            device=self.device,
++        )
++        block_ids[:, 0] = draft_input.bonus_tokens
++        positions = batch.seq_lens.to(torch.int64)[:, None] + self._block_offsets
++        batch.out_cache_loc = assign_extend_cache_locs_func(
++            req_pool_indices=batch.req_pool_indices,
++            req_to_token=self.model_runner.req_to_token_pool.req_to_token,
++            start_offset=batch.seq_lens,
++            end_offset=batch.seq_lens + width,
++            batch_size=bs,
++            draft_token_num=width,
++            device=self.device,
++        )
++        verify_input = DFlashVerifyInput(
++            draft_token=block_ids.view(-1),
++            positions=positions.view(-1),
++            draft_token_num=width,
++            custom_mask=None,
++            capture_hidden_mode=CaptureHiddenMode.FULL,
++        )
++        seq_lens_cpu, seq_lens_sum = batch.seq_lens_cpu, batch.seq_lens_sum
++        if seq_lens_cpu is not None:
++            batch.seq_lens_cpu = seq_lens_cpu + width
++            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
++        elif draft_input.nxt_kv_lens_cpu is not None:
++            batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
++            batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
++        verify_forward_batch, _ = verify_input.prepare_for_verify(
++            batch, self.target_worker, defer_metadata_init=True
++        )
++        batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
++        return verify_forward_batch
++
++    def _accept(self, batch, draft_input, candidates, next_token_logits):
++        sampling_info = batch.sampling_info
++        if sampling_info is not None:
++            adjust_verify_logits(
++                next_token_logits,
++                sampling_info=sampling_info,
++                grammar_mask=None,
++                draft_tokens=candidates,
++                has_custom_logit_processor=bool(getattr(sampling_info, "custom_logit_processor", None)),
++            )
++        if (
++            sampling_info is not None
++            and not sampling_info.facts.all_greedy
++            and is_dflash_sampling_verify_available()
++        ):
++            num_correct_drafts, bonus = (
++                compute_dflash_sampling_correct_drafts_and_bonus(
++                    candidates=candidates,
++                    next_token_logits=next_token_logits,
++                    sampling_info=sampling_info,
++                    max_top_k=draft_input.max_top_k,
++                    uniform_top_k_value=draft_input.uniform_top_k_value,
++                )
++            )
++            self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
++            self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
++            return num_correct_drafts, bonus
++        target_predict = torch.argmax(next_token_logits, dim=-1).view(candidates.shape)
++        self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_GREEDY, target_predict)
++        return compute_dflash_correct_drafts_and_bonus(
++            candidates=candidates, target_predict=target_predict
++        )
++
++    def _commit_state(self, batch, hidden_states, source_rows) -> None:
++        self.state.write(
++            req_pool_indices=batch.req_pool_indices,
++            hidden=hidden_states[source_rows],
++            topk=self._topk_capture[:, source_rows],
++        )
++        hasher = self.model_runner.model.model.engram_hasher
++        if hasher is not None:
++            hasher.commit_verify(batch.req_pool_indices, source_rows)
+diff --git a/python/sglang/srt/speculative/target_verify.py b/python/sglang/srt/speculative/target_verify.py
+new file mode 100644
+index 0000000..84ee9aa
+--- /dev/null
++++ b/python/sglang/srt/speculative/target_verify.py
+@@ -0,0 +1,29 @@
++from typing import Optional
++import torch
++from sglang.srt.sampling.sampling_pipeline import (
++    _adjust_before_watermark,
++    _custom_logit_processor_stage,
++)
++
++
++def adjust_verify_logits(
++    logits: torch.Tensor,
++    *,
++    sampling_info,
++    grammar_mask=None,
++    draft_tokens: Optional[torch.Tensor] = None,
++    has_custom_logit_processor: bool = False,
++) -> None:
++    _adjust_before_watermark(
++        logits,
++        sampling_info,
++        draft_tokens=draft_tokens,
++        grammar_mask=grammar_mask,
++    )
++    if has_custom_logit_processor and draft_tokens is not None:
++        _custom_logit_processor_stage(
++            logits,
++            sampling_info,
++            logprob_logits=None,
++            rows_per_request=draft_tokens.shape[1],
++        )

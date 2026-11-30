@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+third_party/
+models/
+*.log
+*.safetensors
+*.tar.gz
