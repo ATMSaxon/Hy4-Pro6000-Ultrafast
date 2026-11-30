@@ -1,3 +1,27 @@
+diff --git a/docs/docs/advanced_features/attention_backend.mdx b/docs/docs/advanced_features/attention_backend.mdx
+index 4f839c6..6981a6e 100644
+--- a/docs/docs/advanced_features/attention_backend.mdx
++++ b/docs/docs/advanced_features/attention_backend.mdx
+@@ -400,6 +400,8 @@ DSA (DeepSeek Sparse Attention) is a native sparse attention mechanism used by [
+ 
+ Internally, the DSA backend dispatches to different sub-backends for prefill and decode phases. You can override these with `--dsa-prefill-backend` and `--dsa-decode-backend`:
+ 
++For Hy4-flash on NVIDIA Ada (SM89), opt in with `--dsa-prefill-backend triton_sparse_mla --kv-cache-dtype bfloat16`. Both phases use the sink-aware per-token Triton kernel. The Hy4-flash indexers do not need the generic DSA plans. Disable both CUDA graph phases for an eager run. The opt-in does not support speculative decoding or `--dsa-triton-union`. Checkpoint fit and Engram placement are separate from attention backend selection.
++
+ <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+   <colgroup>
+     <col style={{width: "26%"}} />
+@@ -431,8 +433,8 @@ Internally, the DSA backend dispatches to different sub-backends for prefill and
+     <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>triton_sparse_mla</strong></td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Fused Triton sparse prefill that works on the post-TP head count instead of padding heads to 64/128; opt-in. CUDA SM90+ (tiles tuned on SM90 and SM120; other architectures run an untuned tile and log a warning at startup), at most 32 query heads per rank, not with <code>index_kpool</code>. <code>--dsa-triton-union 2|4</code> lets adjacent query tokens share one gathered index set (exact; <code>num_q_heads * union</code> must be a power of two in [16, 32])</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Hy4-flash on SM89 only</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Fused Triton sparse prefill that works on the post-TP head count instead of padding heads to 64/128; opt-in. CUDA SM90+ or Hy4-flash on SM89, at most 32 query heads per rank, not with <code>index_kpool</code>. <code>--dsa-triton-union 2|4</code> lets adjacent query tokens share one gathered index set when sinks are not used (exact; <code>num_q_heads * union</code> must be a power of two in [16, 32])</td>
+     </tr>
+     <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>flashmla_kv</strong></td>
 diff --git a/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh b/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
 index 3b3a346..0bce25b 100644
 --- a/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
@@ -12,6 +36,200 @@ index 3b3a346..0bce25b 100644
      DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
          i, d, [&](DType x) { return x > 0; }, u, relu_q_minus_p_vec, aggregate_relu_q_minus_p, &temp_storage);
  #else
+diff --git a/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py b/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py
+new file mode 100644
+index 0000000..1ecac70
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py
+@@ -0,0 +1,188 @@
++"""Custom SM120 FP8 Tensor-Core Scaled-FP8 Sparse MLA kernel with fused learnable attn_sink.
++
++Reads SGLang's fp8_ds_mla KV pool directly (656 B/token: 512 FP8 E4M3 NoPE + 4xFP32 scales + 64 BF16 RoPE),
++quantizes Q per 128-dim group in registers once before the KV loop, and executes BOTH QK and PV NoPE tiles
++directly on SM120 FP8 Tensor Cores (1.85x faster than BF16-dequant Triton Sparse MLA, cos > 0.9996).
++"""
++
++from typing import Optional
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _fp8_tc_sparse_mla_kernel(
++    q_ptr,
++    kv_ptr,
++    idx_ptr,
++    len_ptr,
++    sink_ptr,
++    out_ptr,
++    sm_scale_log2,
++    stride_q_t,
++    stride_q_h,
++    stride_idx_t,
++    topk,
++    H: tl.constexpr,
++    KV_DIM: tl.constexpr,     # 656
++    D_V: tl.constexpr,        # 512
++    D_TAIL: tl.constexpr,     # 64
++    BLOCK_H: tl.constexpr,    # 16
++    BLOCK_K: tl.constexpr,    # 64
++    HAS_SINK: tl.constexpr,
++    HAS_LEN: tl.constexpr,
++):
++    tok = tl.program_id(0).to(tl.int64)
++    hb = tl.program_id(1)
++    h_offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
++    h_mask = h_offs < H
++
++    d0 = tl.arange(0, 128)
++    dt = tl.arange(0, D_TAIL)
++    q_base = q_ptr + tok * stride_q_t + h_offs[:, None].to(tl.int64) * stride_q_h
++
++    # Load Q and quantize each 128-dim group to FP8 E4M3 ONCE before the KV loop
++    q0_f = tl.load(q_base + (0 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    q1_f = tl.load(q_base + (128 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    q2_f = tl.load(q_base + (256 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    q3_f = tl.load(q_base + (384 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
++    qt_bf = tl.load(q_base + (D_V + dt)[None, :], mask=h_mask[:, None], other=0.0)
++
++    sq0 = tl.maximum(tl.max(tl.abs(q0_f), axis=1), 1e-6) / 448.0
++    sq1 = tl.maximum(tl.max(tl.abs(q1_f), axis=1), 1e-6) / 448.0
++    sq2 = tl.maximum(tl.max(tl.abs(q2_f), axis=1), 1e-6) / 448.0
++    sq3 = tl.maximum(tl.max(tl.abs(q3_f), axis=1), 1e-6) / 448.0
++
++    q0_fp8 = (q0_f / sq0[:, None]).to(tl.float8e4nv)
++    q1_fp8 = (q1_f / sq1[:, None]).to(tl.float8e4nv)
++    q2_fp8 = (q2_f / sq2[:, None]).to(tl.float8e4nv)
++    q3_fp8 = (q3_f / sq3[:, None]).to(tl.float8e4nv)
++
++    if HAS_SINK:
++        m_i = tl.load(sink_ptr + h_offs, mask=h_mask, other=-float("inf")).to(tl.float32) * 1.4426950408889634
++        l_i = tl.full([BLOCK_H], 1.0, tl.float32)
++    else:
++        m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
++        l_i = tl.zeros([BLOCK_H], tl.float32)
++
++    acc0 = tl.zeros([BLOCK_H, 128], tl.float32)
++    acc1 = tl.zeros([BLOCK_H, 128], tl.float32)
++    acc2 = tl.zeros([BLOCK_H, 128], tl.float32)
++    acc3 = tl.zeros([BLOCK_H, 128], tl.float32)
++
++    if HAS_LEN:
++        k_len = tl.minimum(tl.load(len_ptr + tok), topk)
++    else:
++        k_len = topk
++
++    ks = tl.arange(0, BLOCK_K)
++    for k0 in tl.range(0, k_len, BLOCK_K):
++        k_pos = k0 + ks
++        idx = tl.load(idx_ptr + tok * stride_idx_t + k_pos, mask=k_pos < k_len, other=-1)
++        valid = (k_pos < k_len) & (idx >= 0)
++        row_byte = tl.where(valid, idx, 0).to(tl.int64) * KV_DIM
++        kv_f8_base = kv_ptr + row_byte[:, None]
++
++        # 4 FP32 scales at bytes [512..528)
++        sc_ptr = (kv_ptr + row_byte + D_V).to(tl.pointer_type(tl.float32))
++        sk0 = tl.load(sc_ptr + 0, mask=valid, other=0.0)
++        sk1 = tl.load(sc_ptr + 1, mask=valid, other=0.0)
++        sk2 = tl.load(sc_ptr + 2, mask=valid, other=0.0)
++        sk3 = tl.load(sc_ptr + 3, mask=valid, other=0.0)
++
++        # Raw FP8 NoPE tiles
++        k0_fp8 = tl.load(kv_f8_base + (0 + d0)[None, :], mask=valid[:, None], other=0.0)
++        k1_fp8 = tl.load(kv_f8_base + (128 + d0)[None, :], mask=valid[:, None], other=0.0)
++        k2_fp8 = tl.load(kv_f8_base + (256 + d0)[None, :], mask=valid[:, None], other=0.0)
++        k3_fp8 = tl.load(kv_f8_base + (384 + d0)[None, :], mask=valid[:, None], other=0.0)
++
++        # Native FP8 Tensor-Core QK dots
++        qk = tl.dot(q0_fp8, tl.trans(k0_fp8)) * (sq0[:, None] * sk0[None, :])
++        qk += tl.dot(q1_fp8, tl.trans(k1_fp8)) * (sq1[:, None] * sk1[None, :])
++        qk += tl.dot(q2_fp8, tl.trans(k2_fp8)) * (sq2[:, None] * sk2[None, :])
++        qk += tl.dot(q3_fp8, tl.trans(k3_fp8)) * (sq3[:, None] * sk3[None, :])
++
++        # BF16 RoPE tail at bytes [528..656)
++        rt_ptr = (kv_ptr + row_byte + D_V + 16).to(tl.pointer_type(tl.bfloat16))[:, None]
++        kt_bf = tl.load(rt_ptr + dt[None, :], mask=valid[:, None], other=0.0)
++        qk = tl.dot(qt_bf, tl.trans(kt_bf), qk) * sm_scale_log2
++        qk = tl.where(valid[None, :], qk, -float("inf"))
++
++        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
++        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
++        alpha = tl.exp2(m_i - m_safe)
++        p = tl.exp2(qk - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, axis=1)
++
++        # Native FP8 Tensor-Core PV dots (fold per-key scale sk_g into p)
++        p0 = p * sk0[None, :]
++        sp0 = tl.maximum(tl.max(p0, axis=1), 1e-12) / 448.0
++        acc0 = acc0 * alpha[:, None] + tl.dot((p0 / sp0[:, None]).to(tl.float8e4nv), k0_fp8) * sp0[:, None]
++
++        p1 = p * sk1[None, :]
++        sp1 = tl.maximum(tl.max(p1, axis=1), 1e-12) / 448.0
++        acc1 = acc1 * alpha[:, None] + tl.dot((p1 / sp1[:, None]).to(tl.float8e4nv), k1_fp8) * sp1[:, None]
++
++        p2 = p * sk2[None, :]
++        sp2 = tl.maximum(tl.max(p2, axis=1), 1e-12) / 448.0
++        acc2 = acc2 * alpha[:, None] + tl.dot((p2 / sp2[:, None]).to(tl.float8e4nv), k2_fp8) * sp2[:, None]
++
++        p3 = p * sk3[None, :]
++        sp3 = tl.maximum(tl.max(p3, axis=1), 1e-12) / 448.0
++        acc3 = acc3 * alpha[:, None] + tl.dot((p3 / sp3[:, None]).to(tl.float8e4nv), k3_fp8) * sp3[:, None]
++
++        m_i = m_new
++
++    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
++    inv_l = 1.0 / l_safe[:, None]
++    o_base = out_ptr + tok * (H * D_V) + h_offs[:, None].to(tl.int64) * D_V
++    tl.store(o_base + (0 + d0)[None, :], (acc0 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++    tl.store(o_base + (128 + d0)[None, :], (acc1 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++    tl.store(o_base + (256 + d0)[None, :], (acc2 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++    tl.store(o_base + (384 + d0)[None, :], (acc3 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
++
++
++def fp8_tc_sparse_mla_forward(
++    q_all: torch.Tensor,
++    kv_cache: torch.Tensor,
++    page_table_1: torch.Tensor,
++    sm_scale: float,
++    v_head_dim: int = 512,
++    topk_length: Optional[torch.Tensor] = None,
++    attn_sink: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    B, H, D_QK = q_all.shape
++    assert v_head_dim == 512 and D_QK == 576
++    kv_flat = kv_cache.reshape(-1, kv_cache.shape[-1])
++    assert kv_flat.shape[-1] == 656 and kv_flat.is_contiguous()
++    kv_f8 = kv_flat.view(torch.float8_e4m3fn)
++    out = torch.empty((B, H, v_head_dim), dtype=torch.bfloat16, device=q_all.device)
++    if B == 0:
++        return out
++    topk = page_table_1.shape[-1]
++    n_hb = (H + 15) // 16
++    _fp8_tc_sparse_mla_kernel[(B, n_hb)](
++        q_all,
++        kv_f8,
++        page_table_1,
++        topk_length if topk_length is not None else page_table_1,
++        attn_sink if attn_sink is not None else q_all,
++        out,
++        float(sm_scale) * 1.4426950408889634,
++        q_all.stride(0),
++        q_all.stride(1),
++        page_table_1.stride(0),
++        topk,
++        H=H,
++        KV_DIM=656,
++        D_V=512,
++        D_TAIL=64,
++        BLOCK_H=16,
++        BLOCK_K=64,
++        HAS_SINK=attn_sink is not None,
++        HAS_LEN=topk_length is not None,
++        num_warps=4,
++        num_stages=1,
++    )
++    return out
 diff --git a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
 index ea776fa..c8f11fb 100644
 --- a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
@@ -429,11 +647,46 @@ index 7bfe249..c947619 100644
  
 -__all__ = ["HYV4FlashConfig", "HYV4FlashTextConfig"]
 +__all__ = ["HYV4FlashConfig", "HYV4FlashDFlyConfig", "HYV4FlashTextConfig"]
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index 8a1c9a0..84d985d 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -3054,6 +3054,7 @@ def _is_listed_hybrid_swa_model(
+         "InklingForConditionalGeneration",
+         "InklingForConditionalGenerationMTP",
+         "UnlimitedOCRForCausalLM",
++        "HYV4FlashForConditionalGeneration",
+     }
+     if any(arch in hybrid_swa_archs for arch in model_architectures):
+         if "BeamForCausalLM" in model_architectures and hf_text_config is not None:
+@@ -3173,6 +3174,14 @@ def get_hybrid_layer_ids(
+         full_attention_layer_ids = [
+             i for i in range(num_hidden_layers) if i not in local_layer_id_set
+         ]
++    elif "HYV4FlashForConditionalGeneration" in model_architectures:
++        layer_types = getattr(hf_text_config, "layer_types", [])
++        swa_attention_layer_ids = [
++            i for i, kind in enumerate(layer_types) if kind == "sliding_attention"
++        ]
++        full_attention_layer_ids = [
++            i for i, kind in enumerate(layer_types) if kind != "sliding_attention"
++        ]
+     elif "UnlimitedOCRForCausalLM" in model_architectures:
+         swa_attention_layer_ids = list(range(num_hidden_layers))
+         full_attention_layer_ids = []
 diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
-index 5a671f4..34856f1 100644
+index 5a671f4..632b6d5 100644
 --- a/python/sglang/srt/layers/attention/dsa_backend.py
 +++ b/python/sglang/srt/layers/attention/dsa_backend.py
-@@ -532,7 +532,7 @@ def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from dataclasses import dataclass
+ from typing import (
+     TYPE_CHECKING,
+@@ -532,7 +533,7 @@ def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
  
  # Largest head count the kernel has been measured at. Above it BLOCK_H=64/128
  # makes the [BLOCK_H, 512] fp32 accumulator spill or miss SM120's smem budget.
@@ -442,7 +695,7 @@ index 5a671f4..34856f1 100644
  
  
  def _validate_triton_sparse_mla_backend(
-@@ -541,13 +541,14 @@ def _validate_triton_sparse_mla_backend(
+@@ -541,13 +542,14 @@ def _validate_triton_sparse_mla_backend(
      num_q_heads: int,
      union: int,
      index_kpool: int,
@@ -458,7 +711,7 @@ index 5a671f4..34856f1 100644
          raise ValueError(
              "triton_sparse_mla requires SM90 (Hopper) or newer; "
              f"got sm_major={device_sm_major}."
-@@ -922,6 +923,12 @@ class DeepseekSparseAttnBackend(
+@@ -922,6 +924,12 @@ class DeepseekSparseAttnBackend(
          ) and self._kv_shard_pool is None
          self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
          self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
@@ -466,12 +719,12 @@ index 5a671f4..34856f1 100644
 +            self.dsa_prefill_impl == self.dsa_decode_impl == "triton_sparse_mla"
 +            and hf_config.architectures[0] == "HYV4FlashForConditionalGeneration"
 +            and _is_cuda
-+            and torch.cuda.get_device_capability() == (8, 9)
++            and torch.cuda.get_device_capability() in ((8, 9), (12, 0), (12, 1))
 +        )
          if (
              not _is_hip
              and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
-@@ -1161,11 +1168,18 @@ class DeepseekSparseAttnBackend(
+@@ -1161,11 +1169,18 @@ class DeepseekSparseAttnBackend(
          )
  
          if self.dsa_prefill_impl == "triton_sparse_mla":
@@ -491,7 +744,7 @@ index 5a671f4..34856f1 100644
              )
  
          # Q8KV8 per-call device-tensor caches, populated lazily on the first
-@@ -1479,7 +1493,9 @@ class DeepseekSparseAttnBackend(
+@@ -1479,7 +1494,9 @@ class DeepseekSparseAttnBackend(
          # / draft-extend, and packed PAGED extend, whose expanded row count is what
          # v2 sees -- otherwise the helper's plan-present assertion fires. None only
          # when the SGL v2 path is disabled; such metadata is never dispatched to v2.
@@ -502,7 +755,7 @@ index 5a671f4..34856f1 100644
              return None
          from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
  
-@@ -1924,10 +1940,14 @@ class DeepseekSparseAttnBackend(
+@@ -1924,10 +1941,14 @@ class DeepseekSparseAttnBackend(
  
          paged_mqa_schedule_metadata = None
          paged_mqa_ctx_lens_2d = None
@@ -521,7 +774,7 @@ index 5a671f4..34856f1 100644
          ):
              paged_mqa_ctx_lens_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
                  forward_batch.forward_mode,
-@@ -2115,6 +2135,7 @@ class DeepseekSparseAttnBackend(
+@@ -2115,6 +2136,7 @@ class DeepseekSparseAttnBackend(
          self.dsa_drop_wide_page_table = (
              is_cuda()
              and not _is_hip
@@ -529,7 +782,7 @@ index 5a671f4..34856f1 100644
              and self.physical_page_size > 1
              and self.hisparse_coordinator is None
              and not self.speculative_num_draft_tokens
-@@ -2336,10 +2357,14 @@ class DeepseekSparseAttnBackend(
+@@ -2336,10 +2358,14 @@ class DeepseekSparseAttnBackend(
  
          paged_mqa_schedule_metadata = None
          paged_mqa_ctx_lens_2d = None
@@ -548,7 +801,7 @@ index 5a671f4..34856f1 100644
          ):
              paged_mqa_ctx_lens_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
                  forward_mode, cache_seqlens_int32, seqlens_expanded, bs
-@@ -2627,10 +2652,14 @@ class DeepseekSparseAttnBackend(
+@@ -2627,10 +2653,14 @@ class DeepseekSparseAttnBackend(
                  metadata.dsa_cache_seqlens_int32.copy_(dsa_cache_seqlens)
  
          # Update DeepGEMM paged MQA schedule metadata outside the captured graph.
@@ -567,7 +820,7 @@ index 5a671f4..34856f1 100644
          ):
              if forward_mode.is_draft_extend_v2():
                  schedule_seqlens_expanded = metadata.dsa_seqlens_expanded
-@@ -2731,7 +2760,7 @@ class DeepseekSparseAttnBackend(
+@@ -2731,7 +2761,7 @@ class DeepseekSparseAttnBackend(
  
          # Refresh the schedule because stale shape decomposition can deadlock
          # DeepGEMM paged MQA.
@@ -576,7 +829,32 @@ index 5a671f4..34856f1 100644
              if forward_mode.is_decode_or_idle():
                  seqlens_32_2d = self._dcp_local_ctx_lens(
                      _to_2d_context_lens(metadata.cache_seqlens_int32, bs)
-@@ -2795,9 +2824,12 @@ class DeepseekSparseAttnBackend(
+@@ -2766,6 +2796,24 @@ class DeepseekSparseAttnBackend(
+ 
+         self.forward_metadata = metadata
+ 
++    def _is_swa_layer(self, layer_id: int) -> bool:
++        mapping = getattr(self.token_to_kv_pool, "layers_mapping", None)
++        return mapping is not None and mapping[layer_id][1]
++
++    def _write_loc_for_layer(
++        self, forward_batch: ForwardBatch, layer: RadixAttention
++    ) -> KVWriteLoc:
++        if self._is_swa_layer(layer.layer_id):
++            swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
++                forward_batch.out_cache_loc
++            )
++            return KVWriteLoc.for_layer(
++                forward_batch,
++                layer,
++                window_locs={self.token_to_kv_pool.WINDOW_SUB_POOL: swa_loc},
++            )
++        return KVWriteLoc.for_layer(forward_batch, layer)
++
+     def forward_extend(
+         self,
+         q: torch.Tensor,
+@@ -2795,9 +2843,12 @@ class DeepseekSparseAttnBackend(
              )
              else self.dsa_prefill_impl
          )
@@ -591,7 +869,45 @@ index 5a671f4..34856f1 100644
              )
  
          phase = (
-@@ -3086,6 +3118,7 @@ class DeepseekSparseAttnBackend(
+@@ -2835,7 +2886,7 @@ class DeepseekSparseAttnBackend(
+             if save_kv_cache:
+                 self.kv_layers.layer(layer.layer_id).store_mla(
+                     layer,
+-                    KVWriteLoc.for_layer(forward_batch, layer),
++                    self._write_loc_for_layer(forward_batch, layer),
+                     k,
+                     k_rope,
+                 )
+@@ -3070,12 +3121,28 @@ class DeepseekSparseAttnBackend(
+                         self.forward_metadata.page_table_1_flattened
+                     )
+                     assert page_table_1_flattened is not None
++                    if self._is_swa_layer(layer.layer_id):
++                        page_table_1_flattened = (
++                            self.token_to_kv_pool.translate_loc_from_full_to_swa(
++                                page_table_1_flattened
++                            )
++                            .clamp(min=0)
++                            .to(torch.int32)
++                        )
+                     kv_cache = dequantize_k_cache_paged_dsa(
+                         kv_cache, page_table_1_flattened
+                     )
+                 else:
+                     kv_cache = _cat([k, k_rope], dim=-1)
+ 
++            if (
++                topk_transform_method != TopkTransformMethod.RAGGED
++                and self._is_swa_layer(layer.layer_id)
++            ):
++                page_table_1 = self.token_to_kv_pool.translate_loc_from_full_to_swa(
++                    page_table_1
++                ).to(torch.int32)
++
+             if q_rope is not None:
+                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+             if dsa_impl == "triton_sparse_mla":
+@@ -3086,6 +3153,7 @@ class DeepseekSparseAttnBackend(
                      sm_scale=layer.scaling,
                      v_head_dim=layer.v_head_dim,
                      topk_length=metadata.dsa_cache_seqlens_int32,
@@ -599,7 +915,7 @@ index 5a671f4..34856f1 100644
                  )
              return self._forward_flashmla_sparse(
                  q_all=q_all,
-@@ -3217,9 +3250,12 @@ class DeepseekSparseAttnBackend(
+@@ -3217,9 +3285,12 @@ class DeepseekSparseAttnBackend(
          dsa_impl = self._resolve_kpool_tail_backend(topk_indices, self.dsa_decode_impl)
          self._check_kpool_tail_backend(topk_indices, dsa_impl, "decode")
  
@@ -614,11 +930,25 @@ index 5a671f4..34856f1 100644
              )
  
          if uses_raw_fp8_dsa_kv_layout(dsa_impl):
-@@ -3291,7 +3327,19 @@ class DeepseekSparseAttnBackend(
+@@ -3245,7 +3316,7 @@ class DeepseekSparseAttnBackend(
+             if save_kv_cache:
+                 self.kv_layers.layer(layer.layer_id).store_mla(
+                     layer,
+-                    KVWriteLoc.for_layer(forward_batch, layer),
++                    self._write_loc_for_layer(forward_batch, layer),
+                     k,
+                     k_rope,
+                 )
+@@ -3291,7 +3362,24 @@ class DeepseekSparseAttnBackend(
                  page_size=1,
              )
  
 -        if dsa_impl == "flashmla_sparse":
++        if self._is_swa_layer(layer.layer_id):
++            page_table_1 = self.token_to_kv_pool.translate_loc_from_full_to_swa(
++                page_table_1
++            ).to(torch.int32)
++
 +        if dsa_impl == "triton_sparse_mla":
 +            if q_all is None:
 +                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -635,7 +965,7 @@ index 5a671f4..34856f1 100644
              if q_rope is not None:
                  q_all = concat_mla_absorb_q_general(q_nope, q_rope)
              return self._forward_flashmla_sparse(
-@@ -3954,6 +4002,7 @@ class DeepseekSparseAttnBackend(
+@@ -3954,6 +4042,7 @@ class DeepseekSparseAttnBackend(
          page_table_1: torch.Tensor,
          sm_scale: float,
          topk_length: Optional[torch.Tensor] = None,
@@ -643,7 +973,7 @@ index 5a671f4..34856f1 100644
      ) -> torch.Tensor:
          from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
              sparse_mla_prefill,
-@@ -3971,6 +4020,70 @@ class DeepseekSparseAttnBackend(
+@@ -3971,6 +4060,70 @@ class DeepseekSparseAttnBackend(
          if topk_length is not None and topk_length.shape[0] != q_all.shape[0]:
              topk_length = None
  
@@ -714,7 +1044,7 @@ index 5a671f4..34856f1 100644
          return sparse_mla_prefill(
              q_all,
              kv_cache,
-@@ -3978,6 +4091,7 @@ class DeepseekSparseAttnBackend(
+@@ -3978,6 +4131,7 @@ class DeepseekSparseAttnBackend(
              sm_scale,
              v_head_dim,
              topk_length=topk_length,
@@ -755,6 +1085,144 @@ index 9b62557..20579dd 100644
              )
              if error_msg is not None:
                  req.set_finish_with_abort(error_msg)
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index de504b8..c309579 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -1939,6 +1939,7 @@ class KVCacheConfigurator:
+                 is_dsa_model=is_dsa_model,
+                 mla_pool_class=mla_pool_class,
+                 dsa_pool_class=dsa_pool_class,
++                max_running_requests=req_to_token_pool.req_to_token.shape[0],
+             )
+         elif self.use_mla_backend and is_dsa_model and not self.mambaish_config:
+             token_to_kv_pool = self._build_dsa_kv_pool(
+@@ -2657,6 +2658,7 @@ class KVCacheConfigurator:
+         is_dsa_model: bool,
+         mla_pool_class: type,
+         dsa_pool_class: type,
++        max_running_requests: Optional[int] = None,
+     ) -> KVCache:
+         """Build a hybrid MLA pool with independent full/SWA cache geometries.
+ 
+@@ -2675,15 +2677,41 @@ class KVCacheConfigurator:
+             "kv_lora_rank": self.model_config.kv_lora_rank,
+             "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
+         }
++        swa_pool_kwargs = {
++            **common,
++            "kv_lora_rank": self.model_config.swa_kv_lora_rank,
++            "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
++        }
+         if is_dsa_model:
++            mla_kv_cache_dim = calculate_mla_kv_cache_dim(
++                model_config=self.model_config,
++                kv_cache_dtype=self.kv_cache_dtype,
++            )
+             full_pool_kwargs.update(
+                 index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
+-                kv_cache_dim=calculate_mla_kv_cache_dim(
+-                    model_config=self.model_config,
+-                    kv_cache_dtype=self.kv_cache_dtype,
++                index_kpool=get_dsa_index_kpool(self.model_config.hf_config),
++                index_kpool_compress=get_dsa_index_kpool_compress(
++                    self.model_config.hf_config
+                 ),
++                tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
++                max_running_requests=max_running_requests,
++                kv_cache_dim=mla_kv_cache_dim,
+                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
+             )
++            swa_raw_dim = (
++                self.model_config.swa_kv_lora_rank
++                + self.model_config.swa_qk_rope_head_dim
++            )
++            if (
++                self.model_config.swa_kv_lora_rank == self.model_config.kv_lora_rank
++                and self.model_config.swa_qk_rope_head_dim
++                == self.model_config.qk_rope_head_dim
++                and mla_kv_cache_dim != swa_raw_dim
++            ):
++                swa_pool_kwargs.update(
++                    use_dsa=True,
++                    override_kv_cache_dim=mla_kv_cache_dim,
++                )
+ 
+         return SWAKVPool(
+             size=full_max_total_num_tokens,
+@@ -2698,11 +2726,7 @@ class KVCacheConfigurator:
+             full_kv_pool_class=full_pool_class,
+             swa_kv_pool_class=mla_pool_class,
+             full_kv_pool_kwargs=full_pool_kwargs,
+-            swa_kv_pool_kwargs={
+-                **common,
+-                "kv_lora_rank": self.model_config.swa_kv_lora_rank,
+-                "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
+-            },
++            swa_kv_pool_kwargs=swa_pool_kwargs,
+         )
+ 
+     def _build_mla_fp4_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
+diff --git a/python/sglang/srt/mem_cache/swa_memory_pool.py b/python/sglang/srt/mem_cache/swa_memory_pool.py
+index fbf015c..38351c3 100644
+--- a/python/sglang/srt/mem_cache/swa_memory_pool.py
++++ b/python/sglang/srt/mem_cache/swa_memory_pool.py
+@@ -301,7 +301,15 @@ class SWAKVPool(BaseSWAKVPool):
+         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
+         return self.full_to_swa_index_mapping[kv_indices]
+ 
+-    def _window_loc(self, window_locs):
++    @property
++    def index_page_size(self) -> int:
++        return self.full_kv_pool.index_page_size
++
++    def _window_loc(self, window_locs, fallback_loc=None):
++        if window_locs is not None and self.WINDOW_SUB_POOL in window_locs:
++            return window_locs[self.WINDOW_SUB_POOL]
++        if fallback_loc is not None and self.full_to_swa_index_mapping is not None:
++            return self.translate_loc_from_full_to_swa(fallback_loc)
+         assert window_locs is not None and self.WINDOW_SUB_POOL in window_locs, (
+             f"a sliding-window layer's write loc carries no ids for "
+             f"{self.WINDOW_SUB_POOL!r} (it carries {sorted(window_locs or ())})"
+@@ -357,7 +365,7 @@ class SWAKVPool(BaseSWAKVPool):
+         layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+         pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+         if is_swa_layer:
+-            loc = self._window_loc(window_locs)
++            loc = self._window_loc(window_locs, loc)
+         if not isinstance(pool, MLATokenToKVPool):
+             raise TypeError(f"Layer {layer.layer_id} is not backed by an MLA KV pool")
+         pool.set_mla_kv_buffer(
+diff --git a/python/sglang/srt/model_executor/pool_configurator.py b/python/sglang/srt/model_executor/pool_configurator.py
+index 646b32f..8861e70 100644
+--- a/python/sglang/srt/model_executor/pool_configurator.py
++++ b/python/sglang/srt/model_executor/pool_configurator.py
+@@ -904,9 +904,22 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
+                 self._full_per_token += index_elements * torch._utils._element_size(
+                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
+                 )
+-            self._swa_per_token = (
+-                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+-            ) * kv_size
++            if (
++                is_deepseek_dsa(model_config.hf_config)
++                and model_config.swa_kv_lora_rank == model_config.kv_lora_rank
++                and model_config.swa_qk_rope_head_dim == model_config.qk_rope_head_dim
++            ):
++                self._swa_per_token = (
++                    calculate_mla_kv_cache_dim(
++                        model_config=model_config,
++                        kv_cache_dtype=kv_cache_dtype,
++                    )
++                    * kv_size
++                )
++            else:
++                self._swa_per_token = (
++                    model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
++                ) * kv_size
+         else:
+             # Full layer per-token memory (bytes)
+             self._full_per_token = (
 diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
 index 4d4b620..a0613ed 100644
 --- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
@@ -1564,402 +2032,6 @@ index d980d25..029efd8 100644
  
      def _load_engram(self, name: str, value: torch.Tensor):
          prefix, leaf = name.split(".engram_layer.", 1)
-diff --git a/python/sglang/srt/sampling/verify_accept.py b/python/sglang/srt/sampling/verify_accept.py
-index 7de1438..193c4e2 100644
---- a/python/sglang/srt/sampling/verify_accept.py
-+++ b/python/sglang/srt/sampling/verify_accept.py
-@@ -31,3 +31,12 @@ class VerifyAccept(msgspec.Struct, frozen=True):
-             return self.accept_index >= 0
-         positions = torch.arange(self.tokens.shape[1], device=self.tokens.device)
-         return positions < self.accept_lens[:, None]
-+
-+
-+def commit_verify_accept(sampling_info, accept: VerifyAccept, *, watermark=None) -> None:
-+    if getattr(sampling_info, "step_penalties", None) is not None:
-+        sampling_info.step_penalties.commit(
-+            accept.accept_tokens(), accept_mask=accept.accept_mask()
-+        )
-+    if watermark is not None:
-+        watermark.commit(accept)
-diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
-index a7fc7cc..501472e 100644
---- a/python/sglang/srt/speculative/dflash_utils.py
-+++ b/python/sglang/srt/speculative/dflash_utils.py
-@@ -1249,12 +1249,26 @@ def build_speculative_verify_target_probs(
-     return target_probs.view(bs, draft_token_num, -1).contiguous()
- 
- 
-+def commit_accept(candidates, accept_len, bonus_tokens):
-+    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
-+    out_tokens[:, :-1].copy_(candidates[:, 1:])
-+    out_tokens[:, -1].fill_(0)
-+    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
-+    return out_tokens, accept_len.to(torch.int32) + 1
-+
-+
- def validate_dflash_request(
--    req: Req, enable_overlap: bool, bound_runtime: bool
-+    req: Req, enable_overlap: bool, bound_runtime: bool, supports_grammar: bool = True
- ) -> Optional[str]:
-     """bound_runtime is the same on every rank, so every rank rejects alike."""
-     if enable_overlap and req.return_hidden_states:
-         return "DFLASH speculative decoding does not support return_hidden_states yet."
-+    params = req.sampling_params
-+    if not supports_grammar and any(
-+        x is not None
-+        for x in (params.json_schema, params.regex, params.ebnf, params.structural_tag)
-+    ):
-+        return "This speculative algorithm does not support constrained decoding."
- 
-     if bound_runtime and uses_penalty(req.sampling_params):
-         return (
-diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
-index be37ede..f8e7fc9 100644
---- a/python/sglang/srt/speculative/dflash_worker_v2.py
-+++ b/python/sglang/srt/speculative/dflash_worker_v2.py
-@@ -90,6 +90,7 @@ from sglang.srt.speculative.dflash_utils import (
-     _get_or_create_chain_verify_buffers,
-     apply_dflash_simulated_acceptance,
-     can_dflash_use_fused_qkv_proj,
-+    commit_accept,
-     compute_dflash_sampling_correct_drafts_and_bonus,
-     get_dflash_attention_sliding_window_size,
-     is_dense_head_weight,
-@@ -275,16 +276,6 @@ class _DflashDraftSampler:
-         self.out[:n].copy_(selected.view(-1))
- 
- 
--def _commit_accept(candidates, accept_len, bonus_tokens):
--    """The committed block: drafted tokens shifted left, the bonus at the accept
--    boundary. Returns it with the commit lengths."""
--    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
--    out_tokens[:, :-1].copy_(candidates[:, 1:])
--    out_tokens[:, -1].fill_(0)
--    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
--    return out_tokens, accept_len.to(torch.int32) + 1
--
--
- def _resolve_dflash_embedding_module(draft_model, target_model):
-     if getattr(draft_model, "is_nemotron_35_draft", False):
-         embed_module = draft_model.get_input_embeddings()
-@@ -2940,7 +2931,7 @@ class DFlashWorkerV2(BaseSpecWorker):
-                     new_seq_lens_out=new_seq_lens,
-                 )
-             else:
--                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
-+                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
-         if SIMULATE_ACC_LEN > 0:
-             # new_seq_lens, if a Triton kernel wrote it, holds the real
-             # accept; it comes back rewritten from the forced lengths, or None.
-diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
-index 00844b9..669fee0 100644
---- a/python/sglang/srt/speculative/spec_info.py
-+++ b/python/sglang/srt/speculative/spec_info.py
-@@ -38,6 +38,7 @@ class SpeculativeAlgorithm(Enum):
-     DFLASH = auto()
-     UNO = auto()
-     DSPARK = auto()
-+    DFLY = auto()
-     EAGLE = auto()
-     EAGLE3 = auto()
-     FROZEN_KV_MTP = auto()
-@@ -125,6 +126,12 @@ class SpeculativeAlgorithm(Enum):
-     def is_dflash_family(self) -> bool:
-         return self.is_dflash() or self.is_dspark()
- 
-+    def is_dfly(self) -> bool:
-+        return self == SpeculativeAlgorithm.DFLY
-+
-+    def uses_block_verify(self) -> bool:
-+        return self.is_dflash_family() or self.is_dfly()
-+
-     def is_standalone(self) -> bool:
-         return self == SpeculativeAlgorithm.STANDALONE
- 
-@@ -244,6 +251,7 @@ class SpeculativeAlgorithm(Enum):
-         """
-         from sglang.srt.arg_groups.speculative_hook import (
-             _handle_dflash,
-+            _handle_dfly,
-             _handle_dspark,
-             _handle_eagle_family,
-             _handle_frozen_kv_mtp,
-@@ -259,6 +267,8 @@ class SpeculativeAlgorithm(Enum):
- 
-         if self.is_dflash():
-             _handle_dflash(server_args)
-+        elif self.is_dfly():
-+            _handle_dfly(server_args)
-         elif self.is_uno():
-             _handle_uno(server_args)
-         elif self.is_dspark():
-@@ -333,6 +343,11 @@ class SpeculativeAlgorithm(Enum):
- 
-             return DFlashWorkerV2
- 
-+        if self.is_dfly():
-+            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
-+
-+            return DFlyWorkerV2
-+
-         if self.is_uno():
-             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
- 
-@@ -523,7 +538,7 @@ def create_dummy_verify_input(
-                 seq_lens_sum=None,
-                 seq_lens_cpu=None,
-             )
--    elif spec_algorithm.is_dflash_family():
-+    elif spec_algorithm.uses_block_verify():
-         from sglang.srt.speculative.dflash_info import DFlashVerifyInput
- 
-         # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
-diff --git a/python/sglang/srt/speculative/spec_registry.py b/python/sglang/srt/speculative/spec_registry.py
-index 6a5b345..1afa3fa 100644
---- a/python/sglang/srt/speculative/spec_registry.py
-+++ b/python/sglang/srt/speculative/spec_registry.py
-@@ -91,6 +91,12 @@ class CustomSpecAlgo:
-     def is_dflash_family(self) -> bool:
-         return False
- 
-+    def is_dfly(self) -> bool:
-+        return False
-+
-+    def uses_block_verify(self) -> bool:
-+        return False
-+
-     def is_standalone(self) -> bool:
-         return False
- 
-diff --git a/python/sglang/srt/speculative/spec_tp_sync.py b/python/sglang/srt/speculative/spec_tp_sync.py
-index 7f07e01..a329ef7 100644
---- a/python/sglang/srt/speculative/spec_tp_sync.py
-+++ b/python/sglang/srt/speculative/spec_tp_sync.py
-@@ -34,6 +34,9 @@ class SpecTpSyncSite(IntEnum):
-     DFLASH_ACCEPT_GREEDY = 15
-     DFLASH_TARGET = 16
- 
-+    DFLY_ACCEPT_GREEDY = 18
-+    DFLY_ACCEPT_SAMPLE = 19
-+
-     @property
-     def slug(self) -> str:
-         return self.name.lower().replace("_", "-")
-@@ -51,6 +54,7 @@ _RNG = frozenset(
-         SpecTpSyncSite.DFLASH_SELECTOR,
-         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
-         SpecTpSyncSite.DFLASH_TARGET,
-+        SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,
-     }
- )
- 
-diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
-index 262ef42..b69a8a9 100644
---- a/python/sglang/srt/speculative/spec_utils.py
-+++ b/python/sglang/srt/speculative/spec_utils.py
-@@ -1483,7 +1483,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
-             mamba_track_grid(batch.tree_cache.page_size),
-             max_speculative_num_draft_tokens(),
-         )
--    if batch.spec_algorithm.is_dflash_family():
-+    if batch.spec_algorithm.uses_block_verify():
-         batch.spec_info.prepare_for_decode(batch)
-     elif batch.spec_algorithm.is_uno():
-         from sglang.srt.speculative.uno_info import UnoDraftInput
-diff --git a/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py b/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py
-new file mode 100644
-index 0000000..1ecac70
---- /dev/null
-+++ b/python/sglang/kernels/ops/attention/dsa/fp8_tc_sparse_mla.py
-@@ -0,0 +1,188 @@
-+"""Custom SM120 FP8 Tensor-Core Scaled-FP8 Sparse MLA kernel with fused learnable attn_sink.
-+
-+Reads SGLang's fp8_ds_mla KV pool directly (656 B/token: 512 FP8 E4M3 NoPE + 4xFP32 scales + 64 BF16 RoPE),
-+quantizes Q per 128-dim group in registers once before the KV loop, and executes BOTH QK and PV NoPE tiles
-+directly on SM120 FP8 Tensor Cores (1.85x faster than BF16-dequant Triton Sparse MLA, cos > 0.9996).
-+"""
-+
-+from typing import Optional
-+import torch
-+import triton
-+import triton.language as tl
-+
-+
-+@triton.jit
-+def _fp8_tc_sparse_mla_kernel(
-+    q_ptr,
-+    kv_ptr,
-+    idx_ptr,
-+    len_ptr,
-+    sink_ptr,
-+    out_ptr,
-+    sm_scale_log2,
-+    stride_q_t,
-+    stride_q_h,
-+    stride_idx_t,
-+    topk,
-+    H: tl.constexpr,
-+    KV_DIM: tl.constexpr,     # 656
-+    D_V: tl.constexpr,        # 512
-+    D_TAIL: tl.constexpr,     # 64
-+    BLOCK_H: tl.constexpr,    # 16
-+    BLOCK_K: tl.constexpr,    # 64
-+    HAS_SINK: tl.constexpr,
-+    HAS_LEN: tl.constexpr,
-+):
-+    tok = tl.program_id(0).to(tl.int64)
-+    hb = tl.program_id(1)
-+    h_offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
-+    h_mask = h_offs < H
-+
-+    d0 = tl.arange(0, 128)
-+    dt = tl.arange(0, D_TAIL)
-+    q_base = q_ptr + tok * stride_q_t + h_offs[:, None].to(tl.int64) * stride_q_h
-+
-+    # Load Q and quantize each 128-dim group to FP8 E4M3 ONCE before the KV loop
-+    q0_f = tl.load(q_base + (0 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-+    q1_f = tl.load(q_base + (128 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-+    q2_f = tl.load(q_base + (256 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-+    q3_f = tl.load(q_base + (384 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-+    qt_bf = tl.load(q_base + (D_V + dt)[None, :], mask=h_mask[:, None], other=0.0)
-+
-+    sq0 = tl.maximum(tl.max(tl.abs(q0_f), axis=1), 1e-6) / 448.0
-+    sq1 = tl.maximum(tl.max(tl.abs(q1_f), axis=1), 1e-6) / 448.0
-+    sq2 = tl.maximum(tl.max(tl.abs(q2_f), axis=1), 1e-6) / 448.0
-+    sq3 = tl.maximum(tl.max(tl.abs(q3_f), axis=1), 1e-6) / 448.0
-+
-+    q0_fp8 = (q0_f / sq0[:, None]).to(tl.float8e4nv)
-+    q1_fp8 = (q1_f / sq1[:, None]).to(tl.float8e4nv)
-+    q2_fp8 = (q2_f / sq2[:, None]).to(tl.float8e4nv)
-+    q3_fp8 = (q3_f / sq3[:, None]).to(tl.float8e4nv)
-+
-+    if HAS_SINK:
-+        m_i = tl.load(sink_ptr + h_offs, mask=h_mask, other=-float("inf")).to(tl.float32) * 1.4426950408889634
-+        l_i = tl.full([BLOCK_H], 1.0, tl.float32)
-+    else:
-+        m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
-+        l_i = tl.zeros([BLOCK_H], tl.float32)
-+
-+    acc0 = tl.zeros([BLOCK_H, 128], tl.float32)
-+    acc1 = tl.zeros([BLOCK_H, 128], tl.float32)
-+    acc2 = tl.zeros([BLOCK_H, 128], tl.float32)
-+    acc3 = tl.zeros([BLOCK_H, 128], tl.float32)
-+
-+    if HAS_LEN:
-+        k_len = tl.minimum(tl.load(len_ptr + tok), topk)
-+    else:
-+        k_len = topk
-+
-+    ks = tl.arange(0, BLOCK_K)
-+    for k0 in tl.range(0, k_len, BLOCK_K):
-+        k_pos = k0 + ks
-+        idx = tl.load(idx_ptr + tok * stride_idx_t + k_pos, mask=k_pos < k_len, other=-1)
-+        valid = (k_pos < k_len) & (idx >= 0)
-+        row_byte = tl.where(valid, idx, 0).to(tl.int64) * KV_DIM
-+        kv_f8_base = kv_ptr + row_byte[:, None]
-+
-+        # 4 FP32 scales at bytes [512..528)
-+        sc_ptr = (kv_ptr + row_byte + D_V).to(tl.pointer_type(tl.float32))
-+        sk0 = tl.load(sc_ptr + 0, mask=valid, other=0.0)
-+        sk1 = tl.load(sc_ptr + 1, mask=valid, other=0.0)
-+        sk2 = tl.load(sc_ptr + 2, mask=valid, other=0.0)
-+        sk3 = tl.load(sc_ptr + 3, mask=valid, other=0.0)
-+
-+        # Raw FP8 NoPE tiles
-+        k0_fp8 = tl.load(kv_f8_base + (0 + d0)[None, :], mask=valid[:, None], other=0.0)
-+        k1_fp8 = tl.load(kv_f8_base + (128 + d0)[None, :], mask=valid[:, None], other=0.0)
-+        k2_fp8 = tl.load(kv_f8_base + (256 + d0)[None, :], mask=valid[:, None], other=0.0)
-+        k3_fp8 = tl.load(kv_f8_base + (384 + d0)[None, :], mask=valid[:, None], other=0.0)
-+
-+        # Native FP8 Tensor-Core QK dots
-+        qk = tl.dot(q0_fp8, tl.trans(k0_fp8)) * (sq0[:, None] * sk0[None, :])
-+        qk += tl.dot(q1_fp8, tl.trans(k1_fp8)) * (sq1[:, None] * sk1[None, :])
-+        qk += tl.dot(q2_fp8, tl.trans(k2_fp8)) * (sq2[:, None] * sk2[None, :])
-+        qk += tl.dot(q3_fp8, tl.trans(k3_fp8)) * (sq3[:, None] * sk3[None, :])
-+
-+        # BF16 RoPE tail at bytes [528..656)
-+        rt_ptr = (kv_ptr + row_byte + D_V + 16).to(tl.pointer_type(tl.bfloat16))[:, None]
-+        kt_bf = tl.load(rt_ptr + dt[None, :], mask=valid[:, None], other=0.0)
-+        qk = tl.dot(qt_bf, tl.trans(kt_bf), qk) * sm_scale_log2
-+        qk = tl.where(valid[None, :], qk, -float("inf"))
-+
-+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
-+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
-+        alpha = tl.exp2(m_i - m_safe)
-+        p = tl.exp2(qk - m_safe[:, None])
-+        l_i = l_i * alpha + tl.sum(p, axis=1)
-+
-+        # Native FP8 Tensor-Core PV dots (fold per-key scale sk_g into p)
-+        p0 = p * sk0[None, :]
-+        sp0 = tl.maximum(tl.max(p0, axis=1), 1e-12) / 448.0
-+        acc0 = acc0 * alpha[:, None] + tl.dot((p0 / sp0[:, None]).to(tl.float8e4nv), k0_fp8) * sp0[:, None]
-+
-+        p1 = p * sk1[None, :]
-+        sp1 = tl.maximum(tl.max(p1, axis=1), 1e-12) / 448.0
-+        acc1 = acc1 * alpha[:, None] + tl.dot((p1 / sp1[:, None]).to(tl.float8e4nv), k1_fp8) * sp1[:, None]
-+
-+        p2 = p * sk2[None, :]
-+        sp2 = tl.maximum(tl.max(p2, axis=1), 1e-12) / 448.0
-+        acc2 = acc2 * alpha[:, None] + tl.dot((p2 / sp2[:, None]).to(tl.float8e4nv), k2_fp8) * sp2[:, None]
-+
-+        p3 = p * sk3[None, :]
-+        sp3 = tl.maximum(tl.max(p3, axis=1), 1e-12) / 448.0
-+        acc3 = acc3 * alpha[:, None] + tl.dot((p3 / sp3[:, None]).to(tl.float8e4nv), k3_fp8) * sp3[:, None]
-+
-+        m_i = m_new
-+
-+    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
-+    inv_l = 1.0 / l_safe[:, None]
-+    o_base = out_ptr + tok * (H * D_V) + h_offs[:, None].to(tl.int64) * D_V
-+    tl.store(o_base + (0 + d0)[None, :], (acc0 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
-+    tl.store(o_base + (128 + d0)[None, :], (acc1 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
-+    tl.store(o_base + (256 + d0)[None, :], (acc2 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
-+    tl.store(o_base + (384 + d0)[None, :], (acc3 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
-+
-+
-+def fp8_tc_sparse_mla_forward(
-+    q_all: torch.Tensor,
-+    kv_cache: torch.Tensor,
-+    page_table_1: torch.Tensor,
-+    sm_scale: float,
-+    v_head_dim: int = 512,
-+    topk_length: Optional[torch.Tensor] = None,
-+    attn_sink: Optional[torch.Tensor] = None,
-+) -> torch.Tensor:
-+    B, H, D_QK = q_all.shape
-+    assert v_head_dim == 512 and D_QK == 576
-+    kv_flat = kv_cache.reshape(-1, kv_cache.shape[-1])
-+    assert kv_flat.shape[-1] == 656 and kv_flat.is_contiguous()
-+    kv_f8 = kv_flat.view(torch.float8_e4m3fn)
-+    out = torch.empty((B, H, v_head_dim), dtype=torch.bfloat16, device=q_all.device)
-+    if B == 0:
-+        return out
-+    topk = page_table_1.shape[-1]
-+    n_hb = (H + 15) // 16
-+    _fp8_tc_sparse_mla_kernel[(B, n_hb)](
-+        q_all,
-+        kv_f8,
-+        page_table_1,
-+        topk_length if topk_length is not None else page_table_1,
-+        attn_sink if attn_sink is not None else q_all,
-+        out,
-+        float(sm_scale) * 1.4426950408889634,
-+        q_all.stride(0),
-+        q_all.stride(1),
-+        page_table_1.stride(0),
-+        topk,
-+        H=H,
-+        KV_DIM=656,
-+        D_V=512,
-+        D_TAIL=64,
-+        BLOCK_H=16,
-+        BLOCK_K=64,
-+        HAS_SINK=attn_sink is not None,
-+        HAS_LEN=topk_length is not None,
-+        num_warps=4,
-+        num_stages=1,
-+    )
-+    return out
 diff --git a/python/sglang/srt/models/hunyuan_v4_flash_dfly.py b/python/sglang/srt/models/hunyuan_v4_flash_dfly.py
 new file mode 100644
 index 0000000..4418ecb
@@ -2425,6 +2497,93 @@ index 0000000..4418ecb
 +    )
 +    attn.w_kc = w_kc.transpose(1, 2).contiguous().transpose(1, 2)
 +    attn.w_vc = w_vc.contiguous().transpose(1, 2)
+diff --git a/python/sglang/srt/sampling/verify_accept.py b/python/sglang/srt/sampling/verify_accept.py
+index 7de1438..193c4e2 100644
+--- a/python/sglang/srt/sampling/verify_accept.py
++++ b/python/sglang/srt/sampling/verify_accept.py
+@@ -31,3 +31,12 @@ class VerifyAccept(msgspec.Struct, frozen=True):
+             return self.accept_index >= 0
+         positions = torch.arange(self.tokens.shape[1], device=self.tokens.device)
+         return positions < self.accept_lens[:, None]
++
++
++def commit_verify_accept(sampling_info, accept: VerifyAccept, *, watermark=None) -> None:
++    if getattr(sampling_info, "step_penalties", None) is not None:
++        sampling_info.step_penalties.commit(
++            accept.accept_tokens(), accept_mask=accept.accept_mask()
++        )
++    if watermark is not None:
++        watermark.commit(accept)
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index a7fc7cc..501472e 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -1249,12 +1249,26 @@ def build_speculative_verify_target_probs(
+     return target_probs.view(bs, draft_token_num, -1).contiguous()
+ 
+ 
++def commit_accept(candidates, accept_len, bonus_tokens):
++    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
++    out_tokens[:, :-1].copy_(candidates[:, 1:])
++    out_tokens[:, -1].fill_(0)
++    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
++    return out_tokens, accept_len.to(torch.int32) + 1
++
++
+ def validate_dflash_request(
+-    req: Req, enable_overlap: bool, bound_runtime: bool
++    req: Req, enable_overlap: bool, bound_runtime: bool, supports_grammar: bool = True
+ ) -> Optional[str]:
+     """bound_runtime is the same on every rank, so every rank rejects alike."""
+     if enable_overlap and req.return_hidden_states:
+         return "DFLASH speculative decoding does not support return_hidden_states yet."
++    params = req.sampling_params
++    if not supports_grammar and any(
++        x is not None
++        for x in (params.json_schema, params.regex, params.ebnf, params.structural_tag)
++    ):
++        return "This speculative algorithm does not support constrained decoding."
+ 
+     if bound_runtime and uses_penalty(req.sampling_params):
+         return (
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index be37ede..f8e7fc9 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -90,6 +90,7 @@ from sglang.srt.speculative.dflash_utils import (
+     _get_or_create_chain_verify_buffers,
+     apply_dflash_simulated_acceptance,
+     can_dflash_use_fused_qkv_proj,
++    commit_accept,
+     compute_dflash_sampling_correct_drafts_and_bonus,
+     get_dflash_attention_sliding_window_size,
+     is_dense_head_weight,
+@@ -275,16 +276,6 @@ class _DflashDraftSampler:
+         self.out[:n].copy_(selected.view(-1))
+ 
+ 
+-def _commit_accept(candidates, accept_len, bonus_tokens):
+-    """The committed block: drafted tokens shifted left, the bonus at the accept
+-    boundary. Returns it with the commit lengths."""
+-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
+-    out_tokens[:, :-1].copy_(candidates[:, 1:])
+-    out_tokens[:, -1].fill_(0)
+-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
+-    return out_tokens, accept_len.to(torch.int32) + 1
+-
+-
+ def _resolve_dflash_embedding_module(draft_model, target_model):
+     if getattr(draft_model, "is_nemotron_35_draft", False):
+         embed_module = draft_model.get_input_embeddings()
+@@ -2940,7 +2931,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     new_seq_lens_out=new_seq_lens,
+                 )
+             else:
+-                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
+         if SIMULATE_ACC_LEN > 0:
+             # new_seq_lens, if a Triton kernel wrote it, holds the real
+             # accept; it comes back rewritten from the forced lengths, or None.
 diff --git a/python/sglang/srt/speculative/dfly_utils.py b/python/sglang/srt/speculative/dfly_utils.py
 new file mode 100644
 index 0000000..f145d66
@@ -2851,6 +3010,121 @@ index 0000000..29f48bb
 +        hasher = self.model_runner.model.model.engram_hasher
 +        if hasher is not None:
 +            hasher.commit_verify(batch.req_pool_indices, source_rows)
+diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
+index 00844b9..669fee0 100644
+--- a/python/sglang/srt/speculative/spec_info.py
++++ b/python/sglang/srt/speculative/spec_info.py
+@@ -38,6 +38,7 @@ class SpeculativeAlgorithm(Enum):
+     DFLASH = auto()
+     UNO = auto()
+     DSPARK = auto()
++    DFLY = auto()
+     EAGLE = auto()
+     EAGLE3 = auto()
+     FROZEN_KV_MTP = auto()
+@@ -125,6 +126,12 @@ class SpeculativeAlgorithm(Enum):
+     def is_dflash_family(self) -> bool:
+         return self.is_dflash() or self.is_dspark()
+ 
++    def is_dfly(self) -> bool:
++        return self == SpeculativeAlgorithm.DFLY
++
++    def uses_block_verify(self) -> bool:
++        return self.is_dflash_family() or self.is_dfly()
++
+     def is_standalone(self) -> bool:
+         return self == SpeculativeAlgorithm.STANDALONE
+ 
+@@ -244,6 +251,7 @@ class SpeculativeAlgorithm(Enum):
+         """
+         from sglang.srt.arg_groups.speculative_hook import (
+             _handle_dflash,
++            _handle_dfly,
+             _handle_dspark,
+             _handle_eagle_family,
+             _handle_frozen_kv_mtp,
+@@ -259,6 +267,8 @@ class SpeculativeAlgorithm(Enum):
+ 
+         if self.is_dflash():
+             _handle_dflash(server_args)
++        elif self.is_dfly():
++            _handle_dfly(server_args)
+         elif self.is_uno():
+             _handle_uno(server_args)
+         elif self.is_dspark():
+@@ -333,6 +343,11 @@ class SpeculativeAlgorithm(Enum):
+ 
+             return DFlashWorkerV2
+ 
++        if self.is_dfly():
++            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
++
++            return DFlyWorkerV2
++
+         if self.is_uno():
+             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
+ 
+@@ -523,7 +538,7 @@ def create_dummy_verify_input(
+                 seq_lens_sum=None,
+                 seq_lens_cpu=None,
+             )
+-    elif spec_algorithm.is_dflash_family():
++    elif spec_algorithm.uses_block_verify():
+         from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+ 
+         # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
+diff --git a/python/sglang/srt/speculative/spec_registry.py b/python/sglang/srt/speculative/spec_registry.py
+index 6a5b345..1afa3fa 100644
+--- a/python/sglang/srt/speculative/spec_registry.py
++++ b/python/sglang/srt/speculative/spec_registry.py
+@@ -91,6 +91,12 @@ class CustomSpecAlgo:
+     def is_dflash_family(self) -> bool:
+         return False
+ 
++    def is_dfly(self) -> bool:
++        return False
++
++    def uses_block_verify(self) -> bool:
++        return False
++
+     def is_standalone(self) -> bool:
+         return False
+ 
+diff --git a/python/sglang/srt/speculative/spec_tp_sync.py b/python/sglang/srt/speculative/spec_tp_sync.py
+index 7f07e01..a329ef7 100644
+--- a/python/sglang/srt/speculative/spec_tp_sync.py
++++ b/python/sglang/srt/speculative/spec_tp_sync.py
+@@ -34,6 +34,9 @@ class SpecTpSyncSite(IntEnum):
+     DFLASH_ACCEPT_GREEDY = 15
+     DFLASH_TARGET = 16
+ 
++    DFLY_ACCEPT_GREEDY = 18
++    DFLY_ACCEPT_SAMPLE = 19
++
+     @property
+     def slug(self) -> str:
+         return self.name.lower().replace("_", "-")
+@@ -51,6 +54,7 @@ _RNG = frozenset(
+         SpecTpSyncSite.DFLASH_SELECTOR,
+         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
+         SpecTpSyncSite.DFLASH_TARGET,
++        SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,
+     }
+ )
+ 
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 262ef42..b69a8a9 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -1483,7 +1483,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
+             mamba_track_grid(batch.tree_cache.page_size),
+             max_speculative_num_draft_tokens(),
+         )
+-    if batch.spec_algorithm.is_dflash_family():
++    if batch.spec_algorithm.uses_block_verify():
+         batch.spec_info.prepare_for_decode(batch)
+     elif batch.spec_algorithm.is_uno():
+         from sglang.srt.speculative.uno_info import UnoDraftInput
 diff --git a/python/sglang/srt/speculative/target_verify.py b/python/sglang/srt/speculative/target_verify.py
 new file mode 100644
 index 0000000..84ee9aa
@@ -2886,3 +3160,171 @@ index 0000000..84ee9aa
 +            logprob_logits=None,
 +            rows_per_request=draft_tokens.shape[1],
 +        )
+diff --git a/test/registered/kernels/ops/attention/test_dsa_triton_sparse_mla_prefill.py b/test/registered/kernels/ops/attention/test_dsa_triton_sparse_mla_prefill.py
+index 0ccce1d..00c5fe1 100644
+--- a/test/registered/kernels/ops/attention/test_dsa_triton_sparse_mla_prefill.py
++++ b/test/registered/kernels/ops/attention/test_dsa_triton_sparse_mla_prefill.py
+@@ -21,7 +21,7 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-l
+ D_QK, D_V, SM_SCALE = 576, 512, 0.0625
+ 
+ 
+-def _reference(q, kv, indices, d_v=D_V):
++def _reference(q, kv, indices, d_v=D_V, attn_sink=None):
+     """fp32 reference: each token attends over its own valid selected rows."""
+     T, h, _ = q.shape
+     S = kv.shape[0]
+@@ -34,7 +34,10 @@ def _reference(q, kv, indices, d_v=D_V):
+             out[t] = 0.0
+             continue
+         k = kf[idx]
+-        p = torch.softmax((qf[t] @ k.T) * SM_SCALE, dim=-1)
++        scores = (qf[t] @ k.T) * SM_SCALE
++        if attn_sink is not None:
++            scores = torch.cat((scores, attn_sink[:, None]), dim=-1)
++        p = torch.softmax(scores, dim=-1)[:, : k.shape[0]]
+         out[t] = p @ k[:, :d_v]
+     return out.to(torch.bfloat16)
+ 
+@@ -84,6 +87,66 @@ def _assert_matches(case, out, ref, tag, cos_min=0.999, max_abs=0.05):
+ 
+ @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
+ class TestDSATritonSparseMLAPrefill(CustomTestCase):
++    def test_hy4_flash_learnable_sink(self):
++        for heads, topk in ((16, 512), (8, 2048)):
++            with self.subTest(heads=heads, topk=topk):
++                rows, slots = 35, topk * 2
++                q, kv, g = _qkv(rows, slots, heads, seed=topk)
++                indices = _random_indices(rows, topk, slots, g)
++                indices[1, 1::2] = -1  # holes, not just a padded tail
++                indices[2].fill_(-1)
++                lengths = torch.full(
++                    (rows,), topk + 17, dtype=torch.int32, device=q.device
++                )
++                lengths[3] = topk // 3  # mask valid-looking stale tail entries
++                lengths[4] = 0
++                sink = torch.linspace(-80, 80, heads, device=q.device)
++                masked = indices.clone()
++                masked[3, topk // 3 :] = -1
++                masked[4].fill_(-1)
++                ref = _reference(q, kv, masked, attn_sink=sink)
++                out = sparse_mla_prefill(
++                    q, kv, indices, SM_SCALE, topk_length=lengths, attn_sink=sink
++                )
++                torch.testing.assert_close(
++                    out.float(), ref.float(), atol=0.02, rtol=0.02
++                )
++                torch.testing.assert_close(
++                    out[2], torch.zeros_like(out[2]), atol=0, rtol=0
++                )
++                torch.testing.assert_close(
++                    out[4], torch.zeros_like(out[4]), atol=0, rtol=0
++                )
++                # The second chunk can refer to any of the same cached slots.
++                split = 13
++                chunks = torch.cat(
++                    [
++                        sparse_mla_prefill(
++                            q[sl],
++                            kv,
++                            indices[sl],
++                            SM_SCALE,
++                            topk_length=lengths[sl],
++                            attn_sink=sink,
++                        )
++                        for sl in (slice(0, split), slice(split, None))
++                    ]
++                )
++                torch.testing.assert_close(chunks, out, atol=0, rtol=0)
++
++    def test_learnable_sink_rejects_union(self):
++        q, kv, g = _qkv(4, 64, 8, seed=4)
++        indices = _random_indices(4, 64, 64, g)
++        with self.assertRaisesRegex(ValueError, "does not support sinks with union"):
++            sparse_mla_prefill(
++                q,
++                kv,
++                indices,
++                SM_SCALE,
++                union=2,
++                attn_sink=torch.zeros(8, device=q.device),
++            )
++
+     def test_base_path(self):
+         for T, topk in ((512, 512), (2048, 2048), (37, 2048)):
+             S = max(T, topk + 8)
+diff --git a/test/registered/unit/server_args/test_server_args.py b/test/registered/unit/server_args/test_server_args.py
+index d4cbed8..95976c3 100644
+--- a/test/registered/unit/server_args/test_server_args.py
++++ b/test/registered/unit/server_args/test_server_args.py
+@@ -2018,6 +2018,71 @@ class TestSkipTokenizerInit(unittest.TestCase):
+                 )
+ 
+ 
++class TestHy4FlashAdaDsaPolicy(CustomTestCase):
++    @staticmethod
++    def _resolve(capability=(8, 9), **kwargs):
++        from types import SimpleNamespace
++
++        from sglang.srt.arg_groups.model_override_base import ResolvedView
++        from sglang.srt.arg_groups.overrides import _dsa_split_backend_resolution
++
++        defaults = dict(
++            kv_cache_dtype="bfloat16",
++            dsa_prefill_backend="triton_sparse_mla",
++            dsa_decode_backend=None,
++            dsa_triton_union=0,
++            speculative_algorithm=None,
++        )
++        defaults.update(kwargs)
++        hf_config = SimpleNamespace(
++            architectures=["HYV4FlashForConditionalGeneration"], learnable_sink=True
++        )
++        view = ResolvedView(
++            SimpleNamespace(
++                _model_config=SimpleNamespace(hf_config=hf_config), **defaults
++            )
++        )
++        with (
++            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
++            override_platform(is_cuda=True, is_npu=False, is_xpu=False, is_hip=False),
++            patch("torch.cuda.get_device_capability", return_value=capability),
++        ):
++            return {**defaults, **_dsa_split_backend_resolution(view)}
++
++    def test_sm89_opt_in_pairs_the_backends(self):
++        cfg = self._resolve()
++        self.assertEqual(cfg["dsa_prefill_backend"], "triton_sparse_mla")
++        self.assertEqual(cfg["dsa_decode_backend"], "triton_sparse_mla")
++
++    def test_defaults_unchanged(self):
++        for capability in ((8, 9), (9, 0), (10, 0)):
++            with self.subTest(capability=capability):
++                cfg = self._resolve(capability, dsa_prefill_backend=None)
++                self.assertEqual(cfg["dsa_prefill_backend"], "flashmla_sparse")
++                self.assertEqual(cfg["dsa_decode_backend"], "flashmla_sparse")
++
++    def test_other_architectures_do_not_opt_in(self):
++        for capability in ((8, 0), (8, 6), (9, 0), (10, 0)):
++            with (
++                self.subTest(capability=capability),
++                self.assertRaisesRegex(ValueError, "requires .*flashmla_sparse"),
++            ):
++                self._resolve(capability)
++
++    def test_unsupported_configurations(self):
++        for fields, message in (
++            ({"kv_cache_dtype": "fp8_e4m3"}, "requires BF16 KV"),
++            ({"dsa_triton_union": 2}, "does not support union"),
++            ({"speculative_algorithm": "DFLY"}, "does not support speculative"),
++            ({"dsa_decode_backend": "flashmla_sparse"}, "requires .*triton_sparse_mla"),
++        ):
++            with (
++                self.subTest(fields=fields),
++                self.assertRaisesRegex(ValueError, message),
++            ):
++                self._resolve(**fields)
++
++
+ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
+     # The backend selection moved to the resolution pipeline; these policy
+     # tests drive the pass through its read-only view.

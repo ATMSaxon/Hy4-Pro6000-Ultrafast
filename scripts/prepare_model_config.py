@@ -59,6 +59,24 @@ def main() -> None:
         action="store_true",
         help="Keep shared_experts, routed_latent, and layer-0 MLP in BF16 instead of online FP8.",
     )
+    ap.add_argument(
+        "--temperature",
+        type=float,
+        default=0.6,
+        help="Default sampling temperature written to generation_config.json (default: 0.6).",
+    )
+    ap.add_argument(
+        "--top-p",
+        type=float,
+        default=0.95,
+        help="Default top_p written to generation_config.json (default: 0.95).",
+    )
+    ap.add_argument(
+        "--top-k",
+        type=int,
+        default=40,
+        help="Default top_k written to generation_config.json (default: 40).",
+    )
     args = ap.parse_args()
 
     src = Path(args.src).resolve()
@@ -66,12 +84,30 @@ def main() -> None:
     dst.mkdir(parents=True, exist_ok=True)
 
     for entry in os.listdir(src):
-        if entry in ("config.json", "hf_quant_config.json", "quant_config.json"):
+        if entry in (
+            "config.json",
+            "generation_config.json",
+            "hf_quant_config.json",
+            "quant_config.json",
+        ):
             continue
         sp, dp = src / entry, dst / entry
         if dp.is_symlink() or dp.exists():
             dp.unlink()
         dp.symlink_to(sp)
+
+    # Write tuned generation_config.json (upstream ships unclipped temp=0.9, top_p=1, top_k=-1)
+    src_gc = src / "generation_config.json"
+    if src_gc.exists():
+        gcfg = json.loads(src_gc.read_text())
+        gcfg["temperature"] = args.temperature
+        gcfg["top_p"] = args.top_p
+        gcfg["top_k"] = args.top_k
+        (dst / "generation_config.json").write_text(json.dumps(gcfg, indent=2) + "\n")
+        print(
+            f"Wrote {dst / 'generation_config.json'} "
+            f"(temperature={args.temperature}, top_p={args.top_p}, top_k={args.top_k})"
+        )
 
     cfg = json.loads((src / "config.json").read_text())
     if args.fp8_config_path:

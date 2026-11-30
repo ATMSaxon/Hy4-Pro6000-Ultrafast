@@ -10,6 +10,7 @@ MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to your prepared Hy4-flash-NVFP4-sglang
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-30000}"
 MEM_FRACTION="${MEM_FRACTION:-0.975}"
+SWA_FULL_TOKENS_RATIO="${SWA_FULL_TOKENS_RATIO:-0.45}"
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-16384}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-256}"
 
@@ -26,6 +27,7 @@ exec "$PYTHON_BIN" -m sglang.launch_server \
   --tp 1 \
   --dsa-prefill-backend triton_sparse_mla \
   --kv-cache-dtype fp8_e4m3 \
+  --swa-full-tokens-ratio "$SWA_FULL_TOKENS_RATIO" \
   --max-running-requests "$MAX_RUNNING_REQUESTS" \
   --mem-fraction-static "$MEM_FRACTION" \
   --chunked-prefill-size 2048 \
